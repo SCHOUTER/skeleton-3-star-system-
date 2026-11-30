@@ -1,10 +1,14 @@
+import ctypes
 import math
-import os
 import sys
 import time
 from pathlib import Path
 
-import dearpygui.dearpygui as dpg
+# isort: split
+# imgui_bundle must load before glfw: pyGLFW then uses imgui_bundle's GLFW library.
+from imgui_bundle import imgui, implot
+
+# isort: split
 import glfw
 import moderngl
 import numpy as np
@@ -38,44 +42,34 @@ star_scale = 1.0
 planet_scale = 1.0
 show_planets = True
 show_trails = True
-control_panel_open = False
 
-# Control panel palette (RGBA). Every fill behind text keeps >= 4.5:1 contrast with HUD_TEXT.
-HUD_TEXT = (190, 225, 235, 255)
-HUD_ACCENT = (35, 185, 200, 255)
-HUD_ACCENT_ACTIVE = (255, 170, 65, 255)
-HUD_COLORS = {
-    "Text": HUD_TEXT,
-    "WindowBg": (7, 12, 22, 250),
-    "ChildBg": (10, 18, 30, 245),
-    "Border": (30, 165, 185, 180),
-    "FrameBg": (14, 28, 42, 255),
-    "FrameBgHovered": (20, 75, 88, 255),
-    "FrameBgActive": (20, 105, 114, 255),
-    "Button": (12, 55, 70, 255),
-    "ButtonHovered": (15, 88, 102, 255),
-    "ButtonActive": (16, 105, 112, 255),
-    "Header": (12, 48, 62, 255),
-    "HeaderHovered": (16, 80, 94, 255),
-    "HeaderActive": (16, 104, 113, 255),
-    "CheckMark": (45, 225, 225, 255),
-    "SliderGrab": HUD_ACCENT,
-    "SliderGrabActive": HUD_ACCENT_ACTIVE,
-}
-PANEL_FONT_SIZE = 16
-PANEL_INPUT_WIDTH = -200  # negative: fill the row, leave this many pixels for the label
-PANEL_FONT_PATHS = (
-    r"C:\Windows\Fonts\arial.ttf",
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
-    "/Library/Fonts/Arial.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-)
+# Interface palette (RGBA 0-1): almanac paper, ink and red rubric.
+# Text colours keep >= 4.5:1 contrast on every paper tone.
+PAPER = (0.937, 0.910, 0.847, 1.0)
+PAPER_DEEP = (0.894, 0.859, 0.776, 1.0)
+PAPER_HOVER = (0.863, 0.820, 0.722, 1.0)
+PAPER_ACTIVE = (0.827, 0.776, 0.659, 1.0)
+INK = (0.118, 0.102, 0.086, 1.0)
+INK_SOFT = (0.353, 0.318, 0.282, 1.0)
+RULE = (0.118, 0.102, 0.086, 0.22)
+RULE_STRONG = (0.118, 0.102, 0.086, 0.55)
+RUBRIC = (0.659, 0.157, 0.118, 1.0)
+VERDICT_GOOD = (0.184, 0.365, 0.227, 1.0)
+VERDICT_FAIR = (0.478, 0.341, 0.043, 1.0)
+FONT_DIR = Path(__file__).parent / "fonts"
+FONT_SIZE = 17
+HEADING_SIZE = 19
+TITLE_SIZE = 24
+PANEL_WIDTH = 410  # logical pixels, docked to the right edge
+CAPTURE_DIR = Path(__file__).parent / "captures"
 ENERGY_ERROR_GOOD = 1e-6
 ENERGY_ERROR_POOR = 1e-3
 ESC_CONFIRM_SECONDS = 1.5
 CAMERA_SPEED = 2.0  # AU per second
 CAMERA_BOOST = 10.0  # speed multiplier while Shift is held
 MOUSE_SENSITIVITY = 0.003
+CLICK_PIXELS = 4.0  # a press and release closer than this selects instead of dragging
+PICK_PIXELS = 9.0  # bodies smaller than this on screen are still clickable
 
 # ============================================================
 # SHADERS
@@ -633,6 +627,7 @@ diagnostics_baseline = None
 last_diagnostics_update = 0.0
 energy_error_times = []
 energy_error_values = []
+diagnostics = {"energy": 0.0, "energy_error": 0.0, "momentum": 0.0, "angular_error": 0.0}
 
 
 def conserved_quantities():
@@ -649,7 +644,7 @@ def conserved_quantities():
 
 
 def update_diagnostics(force=False):
-    """Recompute conserved quantities and push them to the control panel."""
+    """Recompute conserved quantities for the panel and HUD."""
     global diagnostics_rebaseline, diagnostics_baseline, last_diagnostics_update
 
     now = time.perf_counter()
@@ -683,26 +678,21 @@ def update_diagnostics(force=False):
         del energy_error_times[0]
         del energy_error_values[0]
 
-    if not control_panel_open:
-        return
-    dpg.set_value("diag_time", f"t = {simulation_years:.5f} yr   dt = {DT:g} yr")
-    dpg.set_value("diag_energy", f"E = {energy:.9e}")
+    diagnostics.update(
+        energy=energy,
+        energy_error=energy_error,
+        momentum=float(np.linalg.norm(momentum)),
+        angular_error=angular_error,
+    )
+
+
+def energy_verdict(energy_error):
+    """Plain verdict and its ink colour for a relative energy error."""
     if energy_error < ENERGY_ERROR_GOOD:
-        energy_verdict = "good"
-    elif energy_error < ENERGY_ERROR_POOR:
-        energy_verdict = "acceptable"
-    else:
-        energy_verdict = "poor, reduce dt"
-    dpg.set_value(
-        "diag_energy_error", f"Energy drift |dE/E0| = {energy_error:.3e}  ({energy_verdict})"
-    )
-    dpg.set_value(
-        "diag_momentum", f"Total momentum |P| = {np.linalg.norm(momentum):.3e}  (ideal 0)"
-    )
-    dpg.set_value("diag_angular_error", f"Angular momentum drift |dL|/|L0| = {angular_error:.3e}")
-    dpg.set_value("energy_series", [energy_error_times, energy_error_values])
-    dpg.fit_axis_data("energy_x_axis")
-    dpg.fit_axis_data("energy_y_axis")
+        return "good", VERDICT_GOOD
+    if energy_error < ENERGY_ERROR_POOR:
+        return "acceptable", VERDICT_FAIR
+    return "poor, reduce dt", RUBRIC
 
 
 def detect_collision(pos, previous_pos):
@@ -862,7 +852,6 @@ def apply_scenario(name):
     initial_masses[:] = mass
     planet_orbit_radii[TRINARY_PLANETS] = planet_radii
     reset_simulation()
-    dpg.set_value("scenario_note", SCENARIO_NOTES[name])
 
 
 def limit_visual_overlap(centers, radii, floor_radii, gap=0.9):
@@ -902,43 +891,40 @@ def body_value(property_name, body_index):
     return float(rotation_period_years[body_index] * DAYS_PER_YEAR)
 
 
-def density_label(body_index):
-    return f"Density: {densities[body_index]:.3f} g/cm³"
-
-
-def set_body_value(sender, app_data, user_data):
-    property_name, body_index, component = user_data
-
+def set_body_value(property_name, body_index, component, value):
+    """Apply one edited value from the panel; component is the axis for vectors."""
     if property_name in BODY_VALUE_LIMITS:
         minimum, label, unit = BODY_VALUE_LIMITS[property_name]
-        if not (math.isfinite(app_data) and app_data >= minimum):
+        if not (math.isfinite(value) and value >= minimum):
             show_status(f"{label} must be finite and at least {minimum:g} {unit}".rstrip() + ".")
-            dpg.set_value(sender, body_value(property_name, body_index))
             return
+    elif not math.isfinite(value):
+        show_status("Position and velocity must be finite.")
+        return
+    show_status("")
 
     if property_name == "position":
-        positions[body_index, component] = app_data
+        positions[body_index, component] = value
         forget_history(body_index)
         invalidate_physics_cache()
     elif property_name == "velocity":
-        velocities[body_index, component] = app_data
+        velocities[body_index, component] = value
         invalidate_physics_cache()
     elif property_name in ("mass", "volume"):
         if property_name == "mass":
-            masses[body_index] = app_data
+            masses[body_index] = value
         else:
-            volumes_km3[body_index] = app_data
+            volumes_km3[body_index] = value
         update_body_physics(body_index)
-        dpg.set_value(f"density_{body_index}", density_label(body_index))
         if property_name == "mass":
             reset_history()
         invalidate_physics_cache()
     elif property_name == "size":
-        body_visual_scales[body_index] = app_data
+        body_visual_scales[body_index] = value
     elif property_name == "rotation_period":
         # Keep the current spin angle continuous across the period change.
         old_period_years = rotation_period_years[body_index]
-        new_period_years = app_data / DAYS_PER_YEAR
+        new_period_years = value / DAYS_PER_YEAR
         current_angle = (
             rotation_phases[body_index] + 2.0 * math.pi * simulation_years / old_period_years
         )
@@ -966,78 +952,6 @@ def reset_simulation():
     set_paused(False)
     show_status("")
     last_trail_update = 0.0  # refresh trails on the next frame
-
-    for i in range(NUM_BODIES):
-        for component in range(3):
-            dpg.set_value(f"position_{i}_{component}", float(positions[i, component]))
-            dpg.set_value(f"velocity_{i}_{component}", float(velocities[i, component]))
-        for property_name in BODY_VALUE_LIMITS:
-            dpg.set_value(f"{property_name}_{i}", body_value(property_name, i))
-        dpg.set_value(f"density_{i}", density_label(i))
-
-
-def add_body_input(property_name, body_index, label, value_format, step, step_fast):
-    dpg.add_input_float(
-        tag=f"{property_name}_{body_index}",
-        label=label,
-        default_value=body_value(property_name, body_index),
-        format=value_format,
-        step=step,
-        step_fast=step_fast,
-        min_value=BODY_VALUE_LIMITS[property_name][0],
-        min_clamped=True,
-        callback=set_body_value,
-        user_data=(property_name, body_index, None),
-        width=PANEL_INPUT_WIDTH,
-    )
-
-
-def add_body_controls(body_index, body_name):
-    with dpg.collapsing_header(label=body_name, default_open=False):
-        dpg.add_text("PHYSICS", color=HUD_ACCENT)
-        for property_name, heading, values in (
-            ("position", "Position (AU)", positions),
-            ("velocity", "Velocity (AU/year)", velocities),
-        ):
-            dpg.add_text(heading)
-            for component, axis in enumerate("XYZ"):
-                dpg.add_input_float(
-                    tag=f"{property_name}_{body_index}_{component}",
-                    label=f"{property_name.capitalize()} {axis}",
-                    default_value=float(values[body_index, component]),
-                    callback=set_body_value,
-                    user_data=(property_name, body_index, component),
-                    width=PANEL_INPUT_WIDTH,
-                )
-            dpg.add_separator()
-
-        mass_step = max(body_value("mass", body_index) * 0.01, MIN_MASS_SOLAR)
-        add_body_input(
-            "mass", body_index, "Mass (solar masses)", "%.3e", mass_step, mass_step * 10.0
-        )
-        volume = body_value("volume", body_index)
-        add_body_input(
-            "volume",
-            body_index,
-            "Volume (km³)",
-            "%.3e",
-            max(volume * 0.01, MIN_VOLUME_KM3),
-            max(volume * 0.1, MIN_VOLUME_KM3),
-        )
-        dpg.add_text(density_label(body_index), tag=f"density_{body_index}")
-
-        dpg.add_separator()
-        dpg.add_text("DISPLAY (visual only)", color=HUD_ACCENT)
-        add_body_input("size", body_index, "Visual Radius Multiplier", "%.2f", 0.1, 0.5)
-        period_days = body_value("rotation_period", body_index)
-        add_body_input(
-            "rotation_period",
-            body_index,
-            "Rotation Period (days)",
-            "%.4f",
-            max(period_days * 0.01, MIN_ROTATION_PERIOD_DAYS * 0.1),
-            max(period_days * 0.1, MIN_ROTATION_PERIOD_DAYS),
-        )
 
 
 # ============================================================
@@ -1326,52 +1240,32 @@ body_program["star_light_colors"].write(star_light_color_data.tobytes())
 # ============================================================
 
 
-def load_label_font(size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
-    """Load a bold system font on Windows/macOS/Linux."""
-    for font_path in (
-        r"C:\Windows\Fonts\arialbd.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/Library/Fonts/Arial Bold.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ):
-        try:
-            return ImageFont.truetype(font_path, size)
-        except OSError:
-            continue
-    return ImageFont.load_default(size)
+def palette_bytes(color, alpha=1.0):
+    return tuple(round(channel * 255) for channel in (*color[:3], color[3] * alpha))
 
 
 def make_label_texture(text, font):
-    bounds = font.getbbox(text, stroke_width=1)
-    image_width = bounds[2] - bounds[0] + 28
+    """A paper slip with the system name in ink under a red rubric rule."""
+    bounds = font.getbbox(text)
+    image_width = bounds[2] - bounds[0] + 24
     image_height = bounds[3] - bounds[1] + 18
 
     image = Image.new("RGBA", (image_width, image_height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle(
-        (1, 1, image_width - 2, image_height - 2),
-        radius=4,
-        fill=(4, 12, 23, 205),
-        outline=(45, 205, 220, 220),
-        width=1,
+    draw.rectangle(
+        (0, 0, image_width - 1, image_height - 1),
+        fill=palette_bytes(PAPER, 0.94),
+        outline=palette_bytes(RULE_STRONG),
     )
-    draw.line((7, 3, image_width - 8, 3), fill=(255, 166, 70, 235), width=2)
-    draw.text(
-        (14 - bounds[0], 9 - bounds[1]),
-        text,
-        font=font,
-        fill=(185, 241, 248, 255),
-        stroke_width=1,
-        stroke_fill=(2, 8, 16, 230),
-    )
+    draw.line((5, 4, image_width - 6, 4), fill=palette_bytes(RUBRIC), width=2)
+    draw.text((12 - bounds[0], 11 - bounds[1]), text, font=font, fill=palette_bytes(INK))
 
     texture = ctx.texture(image.size, 4, image.tobytes(), alignment=1)
     texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
     return texture, image.size
 
 
-label_font = load_label_font(18)
+label_font = ImageFont.truetype(str(FONT_DIR / "OldStandard-Bold.ttf"), 18)
 system_label_textures = [make_label_texture(name.upper(), label_font) for name in system_names]
 
 
@@ -1650,10 +1544,24 @@ camera_pitch = 0.0
 camera_body_positions = positions.copy()
 camera_body_radii = collision_radii.copy()
 
-mouse_down = False
+mouse_down = False  # left button pressed in the scene, not over the panel
 last_mouse_x = 0.0
 last_mouse_y = 0.0
+press_x = 0.0
+press_y = 0.0
 last_escape_press = -math.inf
+
+# Follow camera: orbit a body ("body") or a system's centre of mass ("system").
+follow_mode = None
+follow_index = 0
+follow_distance = 1.0
+system_body_indices = [
+    np.array([*stars, *(NUM_STARS + planet for planet in planets)], dtype=np.intp)
+    for stars, planets in zip(system_star_indices, system_planet_indices, strict=True)
+]
+body_system = np.empty(NUM_BODIES, dtype=np.intp)
+for system_index, members in enumerate(system_body_indices):
+    body_system[members] = system_index
 
 
 def get_camera_forward():
@@ -1679,18 +1587,36 @@ def key_held(key):
     return glfw.get_key(window, key) == glfw.PRESS
 
 
-def mouse_button_callback(window, button, action, mods):
-    global mouse_down, last_mouse_x, last_mouse_y
+def ui_wants_mouse():
+    return imgui.get_io().want_capture_mouse
 
-    if button == glfw.MOUSE_BUTTON_LEFT:
-        mouse_down = action == glfw.PRESS
-        last_mouse_x, last_mouse_y = glfw.get_cursor_pos(window)
+
+def ui_wants_keyboard():
+    return imgui.get_io().want_capture_keyboard
+
+
+def mouse_button_callback(window, button, action, mods):
+    """Drag in the scene to look; a short click selects the body under the cursor."""
+    global mouse_down, last_mouse_x, last_mouse_y, press_x, press_y
+
+    if button != glfw.MOUSE_BUTTON_LEFT:
+        return
+    x, y = glfw.get_cursor_pos(window)
+    if action == glfw.PRESS:
+        mouse_down = not ui_wants_mouse()
+        press_x, press_y = x, y
+    elif mouse_down:
+        mouse_down = False
+        if math.hypot(x - press_x, y - press_y) < CLICK_PIXELS:
+            select_body(pick_body(x, y))
+    last_mouse_x, last_mouse_y = x, y
 
 
 def sync_mouse_down(window):
     global mouse_down, last_mouse_x, last_mouse_y
 
-    mouse_down = glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+    pressed = glfw.get_mouse_button(window, glfw.MOUSE_BUTTON_LEFT) == glfw.PRESS
+    mouse_down = pressed and not ui_wants_mouse()
     last_mouse_x, last_mouse_y = glfw.get_cursor_pos(window)
 
 
@@ -1711,16 +1637,26 @@ def cursor_enter_callback(window, entered):
 def key_callback(window, key, scancode, action, mods):
     global last_escape_press
 
+    global capture_requested
+
     if action != glfw.PRESS:
         return
-    if key == glfw.KEY_P:
-        toggle_pause()
-    elif key == glfw.KEY_ESCAPE:
+    if key == glfw.KEY_ESCAPE:
         now = glfw.get_time()
         if now - last_escape_press < ESC_CONFIRM_SECONDS:
             glfw.set_window_should_close(window, True)
         else:
             last_escape_press = now
+    elif ui_wants_keyboard():
+        return
+    elif key == glfw.KEY_P:
+        toggle_pause()
+    elif key == glfw.KEY_H:
+        cycle_ui_mode()
+    elif key == glfw.KEY_F:
+        toggle_follow_selected()
+    elif key == glfw.KEY_F12:
+        capture_requested = True
 
 
 def cursor_position_callback(window, x, y):
@@ -1736,13 +1672,97 @@ def cursor_position_callback(window, x, y):
 
 
 def scroll_callback(window, x_offset, y_offset):
-    move_camera_by(get_camera_forward() * y_offset * 0.5)
+    global follow_distance
+
+    if ui_wants_mouse():
+        return
+    if follow_mode is None:
+        move_camera_by(get_camera_forward() * y_offset * 0.5)
+    else:
+        follow_distance = max(follow_distance * 0.85**y_offset, follow_minimum_distance())
+
+
+def pick_body(x, y):
+    """Nearest visible body under the cursor (window coordinates), or None."""
+    scene_width, height = ui_layout()
+    if x >= scene_width:
+        return None
+
+    tan_half = math.tan(math.radians(FOV_DEGREES) / 2.0)
+    forward, right, up = camera_basis()
+    ndc_x = 2.0 * x / scene_width - 1.0
+    ndc_y = 1.0 - 2.0 * y / height
+    ray = forward + (right * ndc_x * scene_width / height + up * ndc_y) * tan_half
+    ray /= np.linalg.norm(ray)
+
+    count = visible_body_count()
+    offsets = camera_body_positions[:count] - camera_position
+    along = offsets @ ray
+    miss = np.linalg.norm(offsets - along[:, None] * ray, axis=1)
+    reach = np.maximum(camera_body_radii[:count], along * tan_half * 2.0 * PICK_PIXELS / height)
+    hits = np.flatnonzero((along > 0.0) & (miss <= reach))
+    if hits.size == 0:
+        return None
+    return int(hits[np.argmin(along[hits])])
+
+
+def follow_target():
+    if follow_mode == "body":
+        return camera_body_positions[follow_index]
+    members = system_body_indices[follow_index]
+    return np.average(camera_body_positions[members], axis=0, weights=masses[members])
+
+
+def follow_minimum_distance():
+    if follow_mode == "body":
+        return camera_clearance(float(camera_body_radii[follow_index])) * 1.5
+    return 0.05
+
+
+def start_following(mode, index):
+    """Orbit a body or a system's centre of mass, looking at it from the current side."""
+    global follow_mode, follow_index, follow_distance, camera_yaw, camera_pitch
+
+    follow_mode, follow_index = mode, index
+    offset = follow_target() - camera_position
+    distance = float(np.linalg.norm(offset))
+    if mode == "body":
+        distance = min(distance, float(camera_body_radii[index]) * 15.0)
+    follow_distance = max(distance, follow_minimum_distance())
+    if distance > 1e-9:
+        direction = offset / np.linalg.norm(offset)
+        camera_yaw = math.atan2(direction[2], direction[0])
+        camera_pitch = float(np.clip(math.asin(float(direction[1])), -1.5, 1.5))
+
+
+def stop_following():
+    global follow_mode
+    follow_mode = None
+
+
+def toggle_follow_selected():
+    if follow_mode == "body" and follow_index == selected_body:
+        stop_following()
+    elif selected_body is not None:
+        start_following("body", selected_body)
+
+
+def update_follow_camera():
+    global camera_position
+
+    if follow_mode is None:
+        return
+    if follow_mode == "body" and follow_index >= visible_body_count():
+        stop_following()
+        return
+    camera_position = follow_target() - get_camera_forward() * follow_distance
 
 
 def travel_to_system(system_index):
     """Jump the camera to a viewpoint above and in front of a system."""
     global camera_position, camera_yaw, camera_pitch
 
+    stop_following()
     star_indices = np.asarray(system_star_indices[system_index], dtype=np.intp)
     center = np.average(positions[star_indices], axis=0, weights=masses[star_indices])
 
@@ -1764,9 +1784,10 @@ def update_camera(delta_time):
         + WORLD_UP * (key_held(glfw.KEY_SPACE) - key_held(glfw.KEY_LEFT_CONTROL))
     )
     length = float(np.linalg.norm(movement))
-    if length == 0.0:
+    if length == 0.0 or ui_wants_keyboard():
         constrain_camera_to_bodies(camera_body_positions, camera_body_radii)
         return
+    stop_following()
 
     boosted = key_held(glfw.KEY_LEFT_SHIFT) or key_held(glfw.KEY_RIGHT_SHIFT)
     speed = CAMERA_SPEED * (CAMERA_BOOST if boosted else 1.0)
@@ -1850,19 +1871,40 @@ glfw.set_key_callback(window, key_callback)
 
 
 # ============================================================
-# CONTROL PANEL
-# A separate DearPyGui viewport, rendered from the main loop (macOS only
-# allows windows on the main thread). Callbacks are queued by DPG and run in
-# render_control_panel_frame, so they never race the physics.
+# INTERFACE
+# Dear ImGui drawn into the simulation window: a paper panel docked to the
+# right and a HUD slip over the scene. The UI is built each frame on the main
+# thread before the physics steps, so edits never race the integrator.
 # ============================================================
+
+UI_MODES = ("panel", "hud", "none")  # H cycles: panel and HUD, HUD only, scene only
+ui_mode = "panel"
+ui_scale = 1.0  # extra scale on platforms whose window coordinates are pixels
+ui_fonts = {}
+status_message = ""
+selected_body = None
+listed_system = 0
+open_tab = None  # tab to bring forward on the next frame
+capture_requested = False
+FOLLOW_OPTIONS = ["Free flight", "Selected body", *(f"Centre of {n}" for n in system_names)]
+KEY_HELP = (
+    ("Drag", "look, or orbit when following"),
+    ("W A S D", "fly forward, left, back, right"),
+    ("Space, Ctrl", "fly up, down"),
+    ("Shift", "fly ten times faster"),
+    ("Scroll", "zoom"),
+    ("Click", "select a body"),
+    ("F", "follow the selected body"),
+    ("P", "pause or resume"),
+    ("H", "panel, HUD only, scene only"),
+    ("F12", "save a still to captures/"),
+    ("Esc twice", "quit"),
+)
 
 
 def set_paused(value):
     global paused
-
     paused = value
-    if control_panel_open:
-        dpg.set_item_label("pause_button", "Resume (P)" if paused else "Pause (P)")
 
 
 def toggle_pause():
@@ -1870,10 +1912,10 @@ def toggle_pause():
 
 
 def show_status(message):
+    global status_message
     if message:
         print(message)
-    if control_panel_open:
-        dpg.set_value("status_text", message)
+    status_message = message
 
 
 def set_time_scale(value):
@@ -1881,196 +1923,639 @@ def set_time_scale(value):
     time_scale = value
 
 
-def set_star_scale(value):
-    global star_scale
-    star_scale = value
+def cycle_ui_mode():
+    global ui_mode
+    ui_mode = UI_MODES[(UI_MODES.index(ui_mode) + 1) % len(UI_MODES)]
 
 
-def set_planet_scale(value):
-    global planet_scale
-    planet_scale = value
+def select_body(index):
+    global selected_body, listed_system, open_tab
 
-
-def set_show_planets(value):
-    global show_planets
-    show_planets = value
-
-
-def set_show_trails(value):
-    global show_trails
-    show_trails = value
-
-
-def build_theme():
-    with dpg.theme() as hud_theme, dpg.theme_component(dpg.mvAll):
-        for name, color in HUD_COLORS.items():
-            dpg.add_theme_color(getattr(dpg, f"mvThemeCol_{name}"), color)
-        dpg.add_theme_style(dpg.mvStyleVar_WindowRounding, 5)
-        dpg.add_theme_style(dpg.mvStyleVar_FrameRounding, 3)
-        dpg.add_theme_style(dpg.mvStyleVar_GrabRounding, 3)
-    dpg.bind_theme(hud_theme)
-
-
-def build_font():
-    """Bind a TTF panel font; on macOS rasterise at retina scale and draw it back down."""
-    font_path = next((path for path in PANEL_FONT_PATHS if os.path.exists(path)), None)
-    if font_path is None:
+    selected_body = index
+    if index is None:
         return
-    content_scale = max(glfw.get_window_content_scale(window)[0], 1.0)
-    with dpg.font_registry():
-        font = dpg.add_font(font_path, round(PANEL_FONT_SIZE * content_scale))
-    dpg.bind_font(font)
-    if sys.platform == "darwin":
-        dpg.set_global_font_scale(1.0 / content_scale)
+    listed_system = int(body_system[index])
+    open_tab = "Bodies"
+    if follow_mode == "body":
+        start_following("body", index)
 
 
-def build_global_controls():
-    dpg.add_button(label="Reset Simulation", callback=reset_simulation)
-    dpg.add_button(label="Pause (P)", tag="pause_button", callback=toggle_pause)
-    dpg.add_text("", tag="status_text", color=HUD_ACCENT_ACTIVE, wrap=0)
-    dpg.add_text(
-        "Camera: drag left mouse to look, W/A/S/D move, Space up, Ctrl down, "
-        "hold Shift to move faster, scroll to zoom. P pause, Esc twice to quit.",
-        wrap=0,
-    )
-    dpg.add_separator()
-
-    dpg.add_combo(
-        SCENARIO_NAMES,
-        label="Scenario",
-        default_value=scenario_name,
-        width=PANEL_INPUT_WIDTH,
-        callback=lambda s, a: apply_scenario(a),
-    )
-    dpg.add_text(SCENARIO_NOTES[scenario_name], tag="scenario_note", wrap=0)
-    dpg.add_combo(
-        list(INTEGRATORS),
-        label="Integrator",
-        default_value=integrator_name,
-        width=PANEL_INPUT_WIDTH,
-        callback=lambda s, a: set_integrator(a),
-    )
-    dpg.add_combo(
-        TIMESTEP_OPTIONS,
-        label="Timestep dt (yr)",
-        default_value=f"{DT:.0e}",
-        width=PANEL_INPUT_WIDTH,
-        callback=lambda s, a: set_timestep(a),
-    )
-    dpg.add_slider_float(
-        label="Time Speed",
-        min_value=0.1,
-        max_value=10.0,
-        default_value=time_scale,
-        width=PANEL_INPUT_WIDTH,
-        callback=lambda s, a: set_time_scale(a),
-    )
-    dpg.add_separator()
-
-    dpg.add_text("DISPLAY (visual only, physics unchanged)")
-    dpg.add_checkbox(
-        label="Show Trajectories",
-        default_value=show_trails,
-        callback=lambda s, a: set_show_trails(a),
-    )
-    dpg.add_checkbox(
-        label="Show Planets",
-        default_value=show_planets,
-        callback=lambda s, a: set_show_planets(a),
-    )
-    dpg.add_slider_float(
-        label="Star Size Exaggeration",
-        min_value=0.25,
-        max_value=4.0,
-        default_value=star_scale,
-        width=PANEL_INPUT_WIDTH,
-        callback=lambda s, a: set_star_scale(a),
-    )
-    dpg.add_slider_float(
-        label="Planet Size Exaggeration",
-        min_value=0.25,
-        max_value=4.0,
-        default_value=planet_scale,
-        width=PANEL_INPUT_WIDTH,
-        callback=lambda s, a: set_planet_scale(a),
-    )
-    dpg.add_separator()
+def ui_layout():
+    """Logical window size minus the docked panel: (scene width, height)."""
+    width, height = glfw.get_window_size(window)
+    panel_width = PANEL_WIDTH * ui_scale if ui_mode == "panel" else 0.0
+    return max(width - panel_width, 1.0), max(height, 1)
 
 
-def build_diagnostics():
-    with dpg.collapsing_header(label="Conservation diagnostics", default_open=False):
-        dpg.add_text(
-            "Relative drift of conserved quantities since the baseline. "
-            f"Energy: below {ENERGY_ERROR_GOOD:.0e} good, above {ENERGY_ERROR_POOR:.0e} "
-            "means the timestep is too large for this configuration.",
-            wrap=0,
+def color(rgba, alpha=None):
+    return imgui.ImVec4(*rgba[:3], rgba[3] if alpha is None else alpha)
+
+
+def color_u32(rgba, alpha=None):
+    return imgui.get_color_u32(color(rgba, alpha))
+
+
+def setup_ui():
+    global ui_scale
+
+    imgui.create_context()
+    implot.create_context()
+    io = imgui.get_io()
+    io.set_ini_filename("")
+    for style_name in ("Regular", "Bold", "Italic"):
+        path = FONT_DIR / f"OldStandard-{style_name}.ttf"
+        ui_fonts[style_name] = io.fonts.add_font_from_file_ttf(str(path), FONT_SIZE)
+
+    # macOS window coordinates are already logical points; elsewhere scale by the DPI.
+    if sys.platform != "darwin":
+        ui_scale = max(glfw.get_window_content_scale(window)[0], 1.0)
+    apply_ui_style()
+
+    imgui.backends.glfw_init_for_opengl(ctypes.cast(window, ctypes.c_void_p).value, True)
+    imgui.backends.opengl3_init("#version 330")
+
+
+def apply_ui_style():
+    style = imgui.get_style()
+    Col = imgui.Col_
+    colors = {
+        Col.text: INK,
+        Col.text_disabled: INK_SOFT,
+        Col.window_bg: PAPER,
+        Col.child_bg: PAPER,
+        Col.popup_bg: PAPER,
+        Col.border: RULE_STRONG,
+        Col.frame_bg: PAPER_DEEP,
+        Col.frame_bg_hovered: PAPER_HOVER,
+        Col.frame_bg_active: PAPER_ACTIVE,
+        Col.button: PAPER_DEEP,
+        Col.button_hovered: PAPER_HOVER,
+        Col.button_active: PAPER_ACTIVE,
+        Col.header: PAPER_ACTIVE,
+        Col.header_hovered: PAPER_HOVER,
+        Col.header_active: PAPER_ACTIVE,
+        Col.check_mark: INK,
+        Col.checkbox_selected_bg: PAPER_DEEP,
+        Col.slider_grab: INK,
+        Col.slider_grab_active: RUBRIC,
+        Col.separator: RULE,
+        Col.separator_hovered: RULE_STRONG,
+        Col.separator_active: RUBRIC,
+        Col.tab: PAPER_DEEP,
+        Col.tab_hovered: PAPER_HOVER,
+        Col.tab_selected: PAPER,
+        Col.tab_selected_overline: RUBRIC,
+        Col.table_header_bg: PAPER,
+        Col.table_border_light: RULE,
+        Col.table_border_strong: RULE_STRONG,
+        Col.table_row_bg: (0.0, 0.0, 0.0, 0.0),
+        Col.table_row_bg_alt: (0.0, 0.0, 0.0, 0.0),
+        Col.scrollbar_bg: PAPER,
+        Col.scrollbar_grab: PAPER_ACTIVE,
+        Col.scrollbar_grab_hovered: INK_SOFT,
+        Col.scrollbar_grab_active: INK,
+        Col.text_selected_bg: (*RUBRIC[:3], 0.25),
+        Col.input_text_cursor: RUBRIC,
+        Col.nav_cursor: RUBRIC,
+        Col.resize_grip: (0.0, 0.0, 0.0, 0.0),
+    }
+    for index, rgba in colors.items():
+        style.set_color_(index, color(rgba))
+
+    style.window_padding = imgui.ImVec2(18, 16)
+    style.frame_padding = imgui.ImVec2(8, 5)
+    style.item_spacing = imgui.ImVec2(8, 7)
+    style.cell_padding = imgui.ImVec2(6, 5)
+    style.scrollbar_size = 10
+    style.grab_min_size = 12
+    style.window_border_size = 1
+    style.frame_border_size = 1
+    style.tab_border_size = 1
+    style.tab_bar_border_size = 1
+    for name in ("window", "child", "frame", "popup", "grab", "tab", "scrollbar"):
+        setattr(style, f"{name}_rounding", 0)
+    style.scale_all_sizes(ui_scale)
+    style.font_scale_dpi = ui_scale
+
+    plot_style = implot.get_style()
+    for index, rgba in {
+        implot.Col_.frame_bg: PAPER,
+        implot.Col_.plot_bg: PAPER,
+        implot.Col_.plot_border: RULE_STRONG,
+        implot.Col_.axis_text: INK_SOFT,
+        implot.Col_.axis_grid: RULE,
+        implot.Col_.axis_tick: RULE_STRONG,
+        implot.Col_.title_text: INK,
+        implot.Col_.legend_bg: PAPER,
+        implot.Col_.legend_border: RULE,
+        implot.Col_.legend_text: INK,
+    }.items():
+        plot_style.set_color_(index, color(rgba))
+
+
+def begin_ui_frame():
+    imgui.backends.opengl3_new_frame()
+    imgui.backends.glfw_new_frame()
+    imgui.new_frame()
+
+
+def end_ui_frame():
+    imgui.render()
+    imgui.backends.opengl3_render_draw_data(imgui.get_draw_data())
+
+
+def shutdown_ui():
+    imgui.backends.opengl3_shutdown()
+    imgui.backends.glfw_shutdown()
+    implot.destroy_context()
+    imgui.destroy_context()
+
+
+# ---------- small building blocks ----------
+
+
+def heading(text):
+    """Section heading in red rubric italic, set off by more space above than below."""
+    imgui.dummy(imgui.ImVec2(0, 8 * ui_scale))
+    imgui.push_font(ui_fonts["Italic"], HEADING_SIZE)
+    imgui.text_colored(color(RUBRIC), text)
+    imgui.pop_font()
+
+
+def note(text, rgba=INK_SOFT):
+    imgui.push_style_color(imgui.Col_.text, color(rgba))
+    imgui.text_wrapped(text)
+    imgui.pop_style_color()
+
+
+def text_right(text, rgba=INK):
+    """Right-align text in the current cell, so tabular figures line up."""
+    offset = imgui.get_content_region_avail().x - imgui.calc_text_size(text).x
+    imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(offset, 0.0))
+    imgui.text_colored(color(rgba), text)
+
+
+def swatch(rgb):
+    size = imgui.get_text_line_height() * 0.62
+    x, y = imgui.get_cursor_screen_pos()
+    y += (imgui.get_text_line_height() - size) * 0.5
+    draw_list = imgui.get_window_draw_list()
+    draw_list.add_rect_filled(
+        imgui.ImVec2(x, y), imgui.ImVec2(x + size, y + size), color_u32(rgb, 1.0)
+    )
+    draw_list.add_rect(imgui.ImVec2(x, y), imgui.ImVec2(x + size, y + size), color_u32(RULE_STRONG))
+    imgui.dummy(imgui.ImVec2(size, imgui.get_text_line_height()))
+    imgui.same_line()
+
+
+def primary_button(label, width):
+    """Ink-filled button for the one main action on the panel."""
+    imgui.push_style_color(imgui.Col_.button, color(INK))
+    imgui.push_style_color(imgui.Col_.button_hovered, color(INK_SOFT))
+    imgui.push_style_color(imgui.Col_.button_active, color(RUBRIC))
+    imgui.push_style_color(imgui.Col_.text, color(PAPER))
+    pressed = imgui.button(label, imgui.ImVec2(width, 0))
+    imgui.pop_style_color(4)
+    return pressed
+
+
+def begin_form(table_id, label_width=118):
+    """Two-column ruled table: label on the left, control filling the right."""
+    flags = imgui.TableFlags_.borders_inner_h | imgui.TableFlags_.sizing_fixed_fit
+    if not imgui.begin_table(table_id, 2, flags):
+        return False
+    imgui.table_setup_column("label", imgui.TableColumnFlags_.width_fixed, label_width * ui_scale)
+    imgui.table_setup_column("value", imgui.TableColumnFlags_.width_stretch)
+    return True
+
+
+def form_row(label):
+    imgui.table_next_row()
+    imgui.table_next_column()
+    imgui.align_text_to_frame_padding()
+    imgui.text(label)
+    imgui.table_next_column()
+    imgui.set_next_item_width(-1)
+
+
+def edit_float(widget_id, value, value_format, step=0.0):
+    """Float field that commits on Enter or a step click; returns the new value or None."""
+    flags = imgui.InputTextFlags_.enter_returns_true
+    changed, new_value = imgui.input_float(widget_id, value, step, step * 10.0, value_format, flags)
+    return new_value if changed else None
+
+
+# ---------- panel ----------
+
+
+def draw_panel(scene_width, height):
+    imgui.set_next_window_pos(imgui.ImVec2(scene_width, 0))
+    imgui.set_next_window_size(imgui.ImVec2(PANEL_WIDTH * ui_scale, height))
+    flags = (
+        imgui.WindowFlags_.no_title_bar
+        | imgui.WindowFlags_.no_resize
+        | imgui.WindowFlags_.no_move
+        | imgui.WindowFlags_.no_collapse
+        | imgui.WindowFlags_.no_saved_settings
+    )
+    imgui.begin("Panel", None, flags)
+    draw_panel_head()
+    if imgui.begin_tab_bar("tabs"):
+        for name, draw_tab in PANEL_TABS:
+            flags = imgui.TabItemFlags_.set_selected if open_tab == name else 0
+            selected, _ = imgui.begin_tab_item(name, None, flags)
+            if selected:
+                draw_tab()
+                imgui.end_tab_item()
+        imgui.end_tab_bar()
+    imgui.end()
+
+
+def draw_panel_head():
+    imgui.push_font(ui_fonts["Bold"], TITLE_SIZE)
+    imgui.text(WINDOW_TITLE)
+    imgui.pop_font()
+    note(f"{NUM_STARS} stars, {NUM_PLANETS} planets, {len(system_names)} systems")
+    imgui.dummy(imgui.ImVec2(0, 4 * ui_scale))
+
+    half = (imgui.get_content_region_avail().x - imgui.get_style().item_spacing.x) * 0.5
+    if primary_button("Resume  (P)" if paused else "Pause  (P)", half):
+        toggle_pause()
+    imgui.same_line()
+    if imgui.button("Reset", imgui.ImVec2(half, 0)):
+        reset_simulation()
+    if status_message:
+        note(status_message, RUBRIC)
+    imgui.dummy(imgui.ImVec2(0, 4 * ui_scale))
+
+
+def draw_simulation_tab():
+    heading("Scenario")
+    if begin_form("scenario"):
+        form_row("Start")
+        changed, index = imgui.combo(
+            "##scenario", SCENARIO_NAMES.index(scenario_name), SCENARIO_NAMES
         )
-        dpg.add_text("", tag="diag_time")
-        dpg.add_text("", tag="diag_energy")
-        dpg.add_text("", tag="diag_energy_error")
-        dpg.add_text("", tag="diag_momentum")
-        dpg.add_text("", tag="diag_angular_error")
-        dpg.add_text(
-            "Baseline resets after Reset, any body edit, or an integrator/timestep change.",
-            wrap=0,
+        if changed:
+            apply_scenario(SCENARIO_NAMES[index])
+        imgui.end_table()
+    note(SCENARIO_NOTES[scenario_name])
+
+    heading("Integration")
+    if begin_form("integration"):
+        form_row("Integrator")
+        names = list(INTEGRATORS)
+        changed, index = imgui.combo("##integrator", names.index(integrator_name), names)
+        if changed:
+            set_integrator(names[index])
+
+        form_row("Timestep dt")
+        current = min(TIMESTEP_OPTIONS, key=lambda option: abs(float(option) - DT))
+        labels = [f"{option} yr" for option in TIMESTEP_OPTIONS]
+        changed, index = imgui.combo("##dt", TIMESTEP_OPTIONS.index(current), labels)
+        if changed:
+            set_timestep(TIMESTEP_OPTIONS[index])
+
+        form_row("Time speed")
+        changed, value = imgui.slider_float("##speed", time_scale, 0.1, 10.0, "×%.1f")
+        if changed:
+            set_time_scale(value)
+        imgui.end_table()
+    steps = max(1, int(STEPS_PER_FRAME * time_scale))
+    note(f"{steps} steps of dt per frame, {steps * DT:.1e} yr of simulated time per frame.")
+
+
+def draw_bodies_tab():
+    global listed_system
+
+    heading("Systems")
+    if begin_form("systems", 90):
+        form_row("System")
+        imgui.set_next_item_width(-90 * ui_scale)
+        _, listed_system = imgui.combo("##system", listed_system, system_names)
+        imgui.same_line()
+        if imgui.button("Travel", imgui.ImVec2(-1, 0)):
+            travel_to_system(listed_system)
+        imgui.end_table()
+    draw_ephemeris_table(listed_system)
+
+    if selected_body is None:
+        heading("Entry")
+        note("Click a body in the sky, or a row above, to open its entry.")
+    else:
+        draw_body_entry(selected_body)
+
+
+def short_body_name(body_index):
+    """Body name without its system's name, which the system picker already shows."""
+    name = body_names[body_index].removeprefix(system_names[body_system[body_index]] + " ")
+    return f"Planet {name}" if name.isdigit() else name
+
+
+def draw_ephemeris_table(system_index):
+    members = system_body_indices[system_index]
+    flags = (
+        imgui.TableFlags_.borders_inner_h
+        | imgui.TableFlags_.borders_outer_h
+        | imgui.TableFlags_.scroll_y
+    )
+    row_height = imgui.get_frame_height()
+    visible_rows = min(len(members), 7) + 1
+    if not imgui.begin_table("ephemeris", 3, flags, imgui.ImVec2(0, visible_rows * row_height)):
+        return
+    imgui.table_setup_scroll_freeze(0, 1)
+    imgui.table_setup_column("Body", imgui.TableColumnFlags_.width_stretch)
+    imgui.table_setup_column("Mass (solar)", imgui.TableColumnFlags_.width_fixed)
+    imgui.table_setup_column("|v| (AU/yr)", imgui.TableColumnFlags_.width_fixed)
+    imgui.push_style_color(imgui.Col_.text, color(INK_SOFT))
+    imgui.table_headers_row()
+    imgui.pop_style_color()
+
+    for body_index in members:
+        body_index = int(body_index)
+        imgui.table_next_row()
+        imgui.table_next_column()
+        clicked, _ = imgui.selectable(
+            f"##row{body_index}",
+            body_index == selected_body,
+            imgui.SelectableFlags_.span_all_columns | imgui.SelectableFlags_.allow_overlap,
         )
-        with dpg.plot(label="Relative energy error", height=180, width=-1):
-            dpg.add_plot_axis(dpg.mvXAxis, label="time (yr)", tag="energy_x_axis")
-            with dpg.plot_axis(dpg.mvYAxis, label="log10 |dE/E0|", tag="energy_y_axis"):
-                dpg.add_line_series([], [], tag="energy_series")
-    dpg.add_separator()
+        if clicked:
+            select_body(body_index)
+        imgui.same_line()
+        swatch(body_colors[body_index])
+        imgui.text(short_body_name(body_index))
+        imgui.table_next_column()
+        text_right(f"{masses[body_index]:.3e}")
+        imgui.table_next_column()
+        text_right(f"{np.linalg.norm(velocities[body_index]):.3f}")
+    imgui.end_table()
 
 
-def build_system_sections():
-    dpg.add_text("STAR SYSTEMS")
-    for system_index, system_name in enumerate(system_names):
-        with dpg.collapsing_header(label=system_name, default_open=(system_index == 0)):
-            dpg.add_button(
-                label="Travel to system",
-                callback=lambda s, a, u: travel_to_system(u),
-                user_data=system_index,
+def draw_body_entry(body_index):
+    """The selected body as a live ephemeris entry; every value can be edited."""
+    heading("Entry")
+    swatch(body_colors[body_index])
+    imgui.push_font(ui_fonts["Bold"], HEADING_SIZE)
+    imgui.text(body_names[body_index])
+    imgui.pop_font()
+    imgui.same_line()
+    kind = "star" if body_index < NUM_STARS else "planet"
+    note(f"{kind} in {system_names[body_system[body_index]]}")
+
+    flags = imgui.TableFlags_.borders_inner_h | imgui.TableFlags_.borders_outer_h
+    if imgui.begin_table("entry", 3, flags):
+        imgui.table_setup_column("", imgui.TableColumnFlags_.width_fixed, 18 * ui_scale)
+        imgui.table_setup_column("Position (AU)", imgui.TableColumnFlags_.width_stretch)
+        imgui.table_setup_column("Velocity (AU/yr)", imgui.TableColumnFlags_.width_stretch)
+        imgui.push_style_color(imgui.Col_.text, color(INK_SOFT))
+        imgui.table_headers_row()
+        imgui.pop_style_color()
+        for component, axis in enumerate("xyz"):
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.align_text_to_frame_padding()
+            imgui.text_colored(color(INK_SOFT), axis)
+            for property_name, values in (("position", positions), ("velocity", velocities)):
+                imgui.table_next_column()
+                imgui.set_next_item_width(-1)
+                value = edit_float(
+                    f"##{property_name}{component}", float(values[body_index, component]), "%.6f"
+                )
+                if value is not None:
+                    set_body_value(property_name, body_index, component, value)
+        imgui.end_table()
+
+    if begin_form("physical"):
+        for property_name, label, value_format, step in (
+            ("mass", "Mass (solar)", "%.4e", body_value("mass", body_index) * 0.01),
+            ("volume", "Volume (km³)", "%.4e", body_value("volume", body_index) * 0.01),
+        ):
+            form_row(label)
+            value = edit_float(
+                f"##{property_name}", body_value(property_name, body_index), value_format, step
             )
-            for star_index in system_star_indices[system_index]:
-                add_body_controls(star_index, body_names[star_index])
-            for planet_index in system_planet_indices[system_index]:
-                body_index = NUM_STARS + planet_index
-                add_body_controls(body_index, body_names[body_index])
+            if value is not None:
+                set_body_value(property_name, body_index, None, value)
+        form_row("Density")
+        imgui.text(f"{densities[body_index]:.3f} g/cm³")
+        imgui.end_table()
+
+    heading("Display only")
+    if begin_form("display"):
+        period = body_value("rotation_period", body_index)
+        for property_name, label, value_format, step in (
+            ("size", "Radius ×", "%.2f", 0.1),
+            (
+                "rotation_period",
+                "Spin (days)",
+                "%.4f",
+                max(period * 0.01, MIN_ROTATION_PERIOD_DAYS),
+            ),
+        ):
+            form_row(label)
+            value = edit_float(
+                f"##{property_name}", body_value(property_name, body_index), value_format, step
+            )
+            if value is not None:
+                set_body_value(property_name, body_index, None, value)
+        imgui.end_table()
+
+    following = follow_mode == "body" and follow_index == body_index
+    width = imgui.get_content_region_avail().x
+    if imgui.button("Stop following  (F)" if following else "Follow  (F)", imgui.ImVec2(width, 0)):
+        toggle_follow_selected()
 
 
-def run_control_panel():
-    global control_panel_open
+def draw_view_tab():
+    global show_trails, show_planets, star_scale, planet_scale
 
-    dpg.create_context()
-    dpg.configure_app(manual_callback_management=True)
-    build_theme()
-    build_font()
+    heading("Display")
+    note("Visual only; the physics is unchanged.")
+    if begin_form("display_options"):
+        form_row("Trajectories")
+        _, show_trails = imgui.checkbox("##trails", show_trails)
+        form_row("Planets")
+        _, show_planets = imgui.checkbox("##planets", show_planets)
+        form_row("Star size")
+        _, star_scale = imgui.slider_float("##star_scale", star_scale, 0.25, 4.0, "×%.2f")
+        form_row("Planet size")
+        _, planet_scale = imgui.slider_float("##planet_scale", planet_scale, 0.25, 4.0, "×%.2f")
+        imgui.end_table()
 
-    with dpg.window(label="Simulation Controls", tag="control_window"):
-        build_global_controls()
-        build_diagnostics()
-        build_system_sections()
+    heading("Camera")
+    if begin_form("camera"):
+        form_row("Follow")
+        if follow_mode == "body":
+            current = 1
+        elif follow_mode == "system":
+            current = 2 + follow_index
+        else:
+            current = 0
+        changed, index = imgui.combo("##follow", current, FOLLOW_OPTIONS)
+        if changed:
+            if index == 0:
+                stop_following()
+            elif index == 1:
+                if selected_body is None:
+                    show_status("Select a body first: click it in the sky.")
+                else:
+                    start_following("body", selected_body)
+            else:
+                start_following("system", index - 2)
+        imgui.end_table()
 
-    dpg.create_viewport(title="Simulation Controls", width=470, height=850, vsync=False)
-    dpg.set_primary_window("control_window", True)
-    dpg.setup_dearpygui()
-    dpg.show_viewport()
-    glfw.make_context_current(window)
-    control_panel_open = True
+    heading("Keys")
+    if begin_form("keys", 110):
+        for key, action in KEY_HELP:
+            form_row(key)
+            imgui.text_colored(color(INK_SOFT), action)
+        imgui.end_table()
 
 
-def render_control_panel_frame():
-    """Run queued panel callbacks, then draw one panel frame."""
-    global control_panel_open
+def draw_diagnostics_tab():
+    heading("Conservation")
+    note(
+        "Drift since the baseline. The baseline resets after Reset, a body edit, "
+        "or a change of integrator or dt."
+    )
+    verdict, verdict_color = energy_verdict(diagnostics["energy_error"])
+    if begin_form("conservation", 190):
+        for label, text, rgba in (
+            ("Energy E", f"{diagnostics['energy']:.6e}", INK),
+            ("Energy drift |dE/E₀|", f"{diagnostics['energy_error']:.2e}", INK),
+            ("Verdict", verdict, verdict_color),
+            ("Momentum |P|, ideal 0", f"{diagnostics['momentum']:.2e}", INK),
+            ("Spin drift |dL|/|L₀|", f"{diagnostics['angular_error']:.2e}", INK),
+        ):
+            form_row(label)
+            text_right(text, rgba)
+        imgui.end_table()
 
-    if not control_panel_open:
+    heading("Energy drift over time")
+    plot_flags = implot.Flags_.no_legend | implot.Flags_.no_menus
+    if implot.begin_plot("##energy", imgui.ImVec2(-1, 230 * ui_scale), plot_flags):
+        implot.setup_axes("t (yr)", "log₁₀ |dE/E₀|", implot.AxisFlags_.auto_fit)
+        implot.setup_axis_limits(implot.ImAxis_.y1, -16.0, 0.0, implot.Cond_.always)
+        thresholds = implot.Spec()
+        thresholds.flags = implot.InfLinesFlags_.horizontal
+        thresholds.line_color = color(RUBRIC, 0.6)
+        implot.plot_inf_lines(
+            "limits",
+            np.log10([ENERGY_ERROR_GOOD, ENERGY_ERROR_POOR]),
+            thresholds,
+        )
+        drift = implot.Spec()
+        drift.line_color = color(INK)
+        drift.line_weight = 1.5
+        implot.plot_line(
+            "|dE/E₀|",
+            np.asarray(energy_error_times, dtype=np.float64),
+            np.asarray(energy_error_values, dtype=np.float64),
+            drift,
+        )
+        implot.end_plot()
+    note(f"Red rules: below {ENERGY_ERROR_GOOD:.0e} good, above {ENERGY_ERROR_POOR:.0e} poor.")
+
+
+PANEL_TABS = (
+    ("Simulation", draw_simulation_tab),
+    ("Bodies", draw_bodies_tab),
+    ("View", draw_view_tab),
+    ("Diagnostics", draw_diagnostics_tab),
+)
+
+
+# ---------- scene overlays ----------
+
+
+def draw_hud():
+    """Running head on a paper slip: time, integration, energy verdict, stamps."""
+    margin = 14 * ui_scale
+    imgui.set_next_window_pos(imgui.ImVec2(margin, margin))
+    imgui.set_next_window_bg_alpha(0.94)
+    flags = (
+        imgui.WindowFlags_.no_decoration
+        | imgui.WindowFlags_.always_auto_resize
+        | imgui.WindowFlags_.no_inputs
+        | imgui.WindowFlags_.no_saved_settings
+        | imgui.WindowFlags_.no_focus_on_appearing
+        | imgui.WindowFlags_.no_nav
+        | imgui.WindowFlags_.no_move
+    )
+    imgui.begin("HUD", None, flags)
+    verdict, verdict_color = energy_verdict(diagnostics["energy_error"])
+    table_flags = imgui.TableFlags_.borders_inner_h | imgui.TableFlags_.sizing_fixed_fit
+    if imgui.begin_table("hud", 2, table_flags):
+        imgui.table_setup_column("label", imgui.TableColumnFlags_.width_fixed, 82 * ui_scale)
+        imgui.table_setup_column("value", imgui.TableColumnFlags_.width_fixed)
+        for label, text, rgba in (
+            ("Time", f"{simulation_years:.5f} yr", INK),
+            ("Speed", f"×{time_scale:.1f}", INK),
+            ("Method", integrator_name, INK),
+            ("dt", f"{DT:.0e} yr", INK),
+            ("|dE/E₀|", f"{diagnostics['energy_error']:.2e}  {verdict}", verdict_color),
+            ("Frame rate", f"{imgui.get_io().framerate:.0f} fps", INK_SOFT),
+        ):
+            imgui.table_next_row()
+            imgui.table_next_column()
+            imgui.text_colored(color(INK_SOFT), label)
+            imgui.table_next_column()
+            text_right(text, rgba)
+        imgui.end_table()
+
+    if paused:
+        imgui.push_font(ui_fonts["Bold"], FONT_SIZE)
+        imgui.text_colored(color(RUBRIC), "PAUSED")
+        imgui.pop_font()
+    imgui.push_text_wrap_pos(imgui.get_cursor_pos_x() + 278 * ui_scale)
+    if status_message:
+        imgui.text_colored(color(RUBRIC), status_message)
+    if math.isfinite(last_escape_press):
+        imgui.text_colored(color(RUBRIC), "Press Esc again to quit.")
+    imgui.pop_text_wrap_pos()
+    imgui.end()
+
+
+def draw_selection_marker(projection, view, scene_width, height):
+    """Paper ring and name slip around the selected body in the scene."""
+    if selected_body is None or selected_body >= visible_body_count():
         return
-    if not dpg.is_dearpygui_running():
-        control_panel_open = False
+    center = camera_body_positions[selected_body]
+    clip = projection @ view @ np.append(center, 1.0)
+    if clip[3] <= 0.0:
         return
+    ndc = clip[:3] / clip[3]
+    x = (ndc[0] + 1.0) * 0.5 * scene_width
+    y = (1.0 - ndc[1]) * 0.5 * height
+    distance = max(float(np.linalg.norm(center - camera_position)), 1e-9)
+    pixel_radius = camera_body_radii[selected_body] / distance * projection[1, 1] * height * 0.5
+    ring = max(pixel_radius * 1.2 + 4.0, 10.0) * 1.0
 
-    dpg.run_callbacks(dpg.get_callback_queue())
-    dpg.render_dearpygui_frame()
-    glfw.make_context_current(window)
+    draw_list = imgui.get_background_draw_list()
+    draw_list.add_circle(imgui.ImVec2(x, y), ring, color_u32(PAPER), 64, 1.5 * ui_scale)
+
+    name = body_names[selected_body]
+    text_size = imgui.calc_text_size(name)
+    left = x + ring * 0.72 + 6.0
+    top = y - ring * 0.72 - text_size.y - 6.0
+    pad = 5.0 * ui_scale
+    draw_list.add_rect_filled(
+        imgui.ImVec2(left - pad, top - pad),
+        imgui.ImVec2(left + text_size.x + pad, top + text_size.y + pad),
+        color_u32(PAPER, 0.94),
+    )
+    draw_list.add_text(imgui.ImVec2(left, top), color_u32(INK), name)
+
+
+def build_ui(scene_width, height):
+    global open_tab
+
+    if ui_mode == "panel":
+        draw_panel(scene_width, height)
+        open_tab = None
+    if ui_mode != "none":
+        draw_hud()
 
 
 # ============================================================
@@ -2210,17 +2695,24 @@ def draw_scene(projection, view, far_plane, width, height, current_time):
     draw_system_labels(projection, view, width, height)
 
 
-def update_window_title(now):
+def expire_escape_hint(now):
     global last_escape_press
 
     if now - last_escape_press >= ESC_CONFIRM_SECONDS:
         last_escape_press = -math.inf
-    escape_hint = " - press Esc again to quit" if math.isfinite(last_escape_press) else ""
-    glfw.set_window_title(
-        window,
-        f"{WINDOW_TITLE} | {NUM_STARS} stars, {NUM_PLANETS} planets"
-        f" | t = {simulation_years:.5f} yr{escape_hint}",
-    )
+
+
+def save_capture(width, height):
+    """Write the finished frame, panel and HUD included, to captures/ as a PNG."""
+    global capture_requested
+
+    capture_requested = False
+    CAPTURE_DIR.mkdir(exist_ok=True)
+    data = ctx.screen.read(viewport=(0, 0, width, height), components=3)
+    image = Image.frombytes("RGB", (width, height), data).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    path = CAPTURE_DIR / time.strftime("still-%Y%m%d-%H%M%S.png")
+    image.save(path)
+    print(f"Saved {path}")
 
 
 def release_gl_resources():
@@ -2253,16 +2745,20 @@ def release_gl_resources():
 # MAIN LOOP
 # ============================================================
 
-run_control_panel()
+setup_ui()
 last_frame_time = glfw.get_time()
 
 try:
     while not glfw.window_should_close(window):
         glfw.poll_events()
-        render_control_panel_frame()
         current_time = glfw.get_time()
         delta_time = max(current_time - last_frame_time, 1e-6)
         last_frame_time = current_time
+        expire_escape_hint(current_time)
+
+        scene_width, window_height = ui_layout()
+        begin_ui_frame()
+        build_ui(scene_width, window_height)
 
         steps = advance_simulation()
         update_diagnostics()
@@ -2274,15 +2770,25 @@ try:
         write_body_instances(shown_positions, shown_radii)
 
         update_camera(delta_time)
+        update_follow_camera()
         constrain_camera_to_bodies(shown_positions, shown_radii)
 
+        # The scene fills the window left of the panel, in framebuffer pixels.
         width, height = (max(size, 1) for size in glfw.get_framebuffer_size(window))
-        projection, view, far_plane = camera_matrices(shown_positions, shown_radii, width / height)
-        draw_scene(projection, view, far_plane, width, height, current_time)
+        pixels_per_point = width / max(glfw.get_window_size(window)[0], 1)
+        scene_pixels = max(1, min(width, round(scene_width * pixels_per_point)))
+        projection, view, far_plane = camera_matrices(
+            shown_positions, shown_radii, scene_pixels / height
+        )
+        draw_scene(projection, view, far_plane, scene_pixels, height, current_time)
+        if ui_mode != "none":
+            draw_selection_marker(projection, view, scene_width, window_height)
+        end_ui_frame()
+        if capture_requested:
+            save_capture(width, height)
         glfw.swap_buffers(window)
-        update_window_title(current_time)
 finally:
+    shutdown_ui()
     release_gl_resources()
-    dpg.destroy_context()
     glfw.destroy_window(window)
     glfw.terminate()
