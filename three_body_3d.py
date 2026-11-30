@@ -14,6 +14,22 @@ import moderngl
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import physics
+from physics import (
+    AU_METERS,
+    C_AU_PER_YEAR,
+    DAYS_PER_YEAR,
+    INTEGRATORS,
+    SOLAR_MASS_KG,
+    G,
+    figure_eight_stars,
+    hierarchical_triple_stars,
+    lagrange_triangle_stars,
+    luminosity,
+    pythagorean_stars,
+    sphere_radius_au,
+)
+
 # ============================================================
 # SETTINGS
 # ============================================================
@@ -25,11 +41,6 @@ TRAIL_LENGTH = 1800
 HISTORY_TRIM_BATCH = 128
 TRAIL_UPDATE_INTERVAL = 0.025
 
-G = 4.0 * math.pi**2  # AU^3 / (solar mass * year^2)
-C_AU_PER_YEAR = 63241.077
-DAYS_PER_YEAR = 365.25
-SOLAR_MASS_KG = 1.98847e30
-AU_METERS = 1.495978707e11
 FOV_DEGREES = 60.0
 WORLD_UP = np.array([0.0, 1.0, 0.0])
 MAX_STAR_LIGHTS = 32
@@ -419,13 +430,6 @@ MIN_VISUAL_SCALE = 0.01
 MIN_ROTATION_PERIOD_DAYS = 0.01
 
 
-def sphere_radius_au(mass, density):
-    """Radius of a uniform sphere; mass in solar masses, density in g/cm^3."""
-    mass_kg = mass * SOLAR_MASS_KG
-    density_kg_m3 = density * 1000.0
-    return (3.0 * mass_kg / (4.0 * math.pi * density_kg_m3)) ** (1.0 / 3.0) / AU_METERS
-
-
 collision_radii = sphere_radius_au(masses, densities)
 volumes_km3 = (4.0 / 3.0) * math.pi * (collision_radii * AU_METERS / 1000.0) ** 3
 
@@ -482,25 +486,7 @@ initial_rotation_phases = rotation_phases.copy()
 
 
 def acceleration(pos):
-    # delta[i, j] points from body i toward body j.
-    delta = pos[None, :, :] - pos[:, None, :]
-    distance = np.linalg.norm(delta, axis=2)
-
-    valid = distance >= 1e-12
-    safe_distance = np.maximum(distance, 1e-12)
-    source_radii = np.maximum(collision_radii[None, :], 1e-12)
-
-    point_mass_factor = G * masses[None, :] / safe_distance**3
-    inside_sphere_factor = G * masses[None, :] / source_radii**3
-
-    factors = np.where(
-        distance >= source_radii,
-        point_mass_factor,
-        inside_sphere_factor,
-    )
-    factors[~valid] = 0.0
-
-    return np.sum(delta * factors[:, :, None], axis=1)
+    return physics.acceleration(pos, masses, collision_radii)
 
 
 cached_acceleration = None
@@ -514,66 +500,12 @@ def invalidate_physics_cache():
 
 
 # ============================================================
-# INTEGRATORS
-# Each advances pos/vel in place by dt. a_start is the acceleration at the
-# incoming positions; the return value is the acceleration at the outgoing
-# positions, or None when the method does not produce it.
+# INTEGRATION
+# The step functions live in physics.py; physics_step applies the chosen one
+# to the live arrays and keeps the outgoing acceleration for the next step.
 # ============================================================
 
 
-def step_euler(pos, vel, dt, a_start):
-    # Explicit Euler: 1st order, energy grows without bound.
-    pos += vel * dt
-    vel += a_start * dt
-    return None
-
-
-def step_symplectic_euler(pos, vel, dt, a_start):
-    # Kick then drift: 1st order but symplectic, so energy error stays bounded.
-    vel += a_start * dt
-    pos += vel * dt
-    return None
-
-
-def step_verlet(pos, vel, dt, a_start):
-    # Velocity Verlet (kick-drift-kick): 2nd order, symplectic, time-reversible.
-    vel += 0.5 * a_start * dt
-    pos += vel * dt
-    a_end = acceleration(pos)
-    vel += 0.5 * a_end * dt
-    return a_end
-
-
-def step_rk4(pos, vel, dt, a_start):
-    # Classic Runge-Kutta: 4th order, but not symplectic -> slow secular energy drift.
-    x0, v0 = pos.copy(), vel.copy()
-    k2x, k2v = v0 + 0.5 * dt * a_start, acceleration(x0 + 0.5 * dt * v0)
-    k3x, k3v = v0 + 0.5 * dt * k2v, acceleration(x0 + 0.5 * dt * k2x)
-    k4x, k4v = v0 + dt * k3v, acceleration(x0 + dt * k3x)
-    pos[:] = x0 + dt / 6.0 * (v0 + 2.0 * k2x + 2.0 * k3x + k4x)
-    vel[:] = v0 + dt / 6.0 * (a_start + 2.0 * k2v + 2.0 * k3v + k4v)
-    return None
-
-
-YOSHIDA_W1 = 1.0 / (2.0 - 2.0 ** (1.0 / 3.0))
-YOSHIDA_W0 = 1.0 - 2.0 * YOSHIDA_W1
-
-
-def step_yoshida4(pos, vel, dt, a_start):
-    # Yoshida (1990): three Verlet sub-steps (one backwards) give 4th order, still symplectic.
-    a = a_start
-    for weight in (YOSHIDA_W1, YOSHIDA_W0, YOSHIDA_W1):
-        a = step_verlet(pos, vel, weight * dt, a)
-    return a
-
-
-INTEGRATORS = {
-    "Euler (1st order)": step_euler,
-    "Symplectic Euler (1st order)": step_symplectic_euler,
-    "Velocity Verlet (2nd order)": step_verlet,
-    "RK4 (4th order, non-symplectic)": step_rk4,
-    "Yoshida (4th order, symplectic)": step_yoshida4,
-}
 integrator_name = "Velocity Verlet (2nd order)"
 TIMESTEP_OPTIONS = ["1e-06", "3e-06", "1e-05", "3e-05", "1e-04"]
 
@@ -598,7 +530,7 @@ def physics_step():
     previous_velocities = velocities.copy()
 
     a0 = cached_acceleration if cached_acceleration is not None else acceleration(positions)
-    a_end = INTEGRATORS[integrator_name](positions, velocities, DT, a0)
+    a_end = INTEGRATORS[integrator_name](positions, velocities, DT, a0, acceleration)
 
     collision = detect_collision(positions, previous_positions)
     if collision is not None:
@@ -631,16 +563,7 @@ diagnostics = {"energy": 0.0, "energy_error": 0.0, "momentum": 0.0, "angular_err
 
 
 def conserved_quantities():
-    """Return total energy (M_sun AU^2/yr^2), linear and angular momentum vectors."""
-    kinetic = 0.5 * float(np.sum(masses * np.einsum("ij,ij->i", velocities, velocities)))
-
-    i, j = np.triu_indices(NUM_BODIES, k=1)
-    distance = np.linalg.norm(positions[i] - positions[j], axis=1)
-    potential = -G * float(np.sum(masses[i] * masses[j] / np.maximum(distance, 1e-12)))
-
-    momentum = np.sum(masses[:, None] * velocities, axis=0)
-    angular_momentum = np.sum(masses[:, None] * np.cross(positions, velocities), axis=0)
-    return kinetic + potential, momentum, angular_momentum
+    return physics.conserved_quantities(positions, velocities, masses)
 
 
 def update_diagnostics(force=False):
@@ -696,31 +619,7 @@ def energy_verdict(energy_error):
 
 
 def detect_collision(pos, previous_pos):
-    """First pair (i, j) whose spheres touch while moving linearly from previous_pos to pos."""
-    pairwise_offsets = previous_pos[:, None, :] - previous_pos[None, :, :]
-    minimum_distances = collision_radii[:, None] + collision_radii[None, :]
-
-    # Cheap rejection: the gap can shrink by at most both bodies' step lengths.
-    start_distances = np.sqrt(np.einsum("ijk,ijk->ij", pairwise_offsets, pairwise_offsets))
-    step_lengths = np.linalg.norm(pos - previous_pos, axis=1)
-    gaps = start_distances - step_lengths[:, None] - step_lengths[None, :] - minimum_distances
-    np.fill_diagonal(gaps, np.inf)
-    if gaps.min() > 1e-9:
-        return None
-
-    pairwise_motion = (pos - previous_pos)[:, None, :] - (pos - previous_pos)[None, :, :]
-    motion_squared = np.einsum("ijk,ijk->ij", pairwise_motion, pairwise_motion)
-    start_motion_dot = np.einsum("ijk,ijk->ij", pairwise_offsets, pairwise_motion)
-    closest_time = np.zeros_like(motion_squared)
-    np.divide(-start_motion_dot, motion_squared, out=closest_time, where=motion_squared > 1e-20)
-    np.clip(closest_time, 0.0, 1.0, out=closest_time)
-    closest_offsets = pairwise_offsets + closest_time[:, :, None] * pairwise_motion
-    pairwise_distances = np.linalg.norm(closest_offsets, axis=2)
-
-    colliding_pairs = np.argwhere(np.triu(pairwise_distances <= minimum_distances, k=1))
-    if len(colliding_pairs) == 0:
-        return None
-    return tuple(int(index) for index in colliding_pairs[0])
+    return physics.detect_collision(pos, previous_pos, collision_radii)
 
 
 # ============================================================
@@ -735,65 +634,6 @@ def detect_collision(pos, previous_pos):
 TRINARY_STARS = list(system_star_indices[0])
 TRINARY_PLANETS = list(system_planet_indices[0])
 TRINARY_BODIES = TRINARY_STARS + [NUM_STARS + p for p in TRINARY_PLANETS]
-SQRT_G = 2.0 * math.pi
-
-
-def figure_eight_stars():
-    # Chenciner & Montgomery (2000); period 6.32591398 (G = 1) = 1.00680 yr here.
-    x1 = np.array([0.97000436, -0.24308753, 0.0])
-    v3 = SQRT_G * np.array([-0.93240737, -0.86473146, 0.0])
-    return np.array([x1, -x1, np.zeros(3)]), np.array([-v3 / 2, -v3 / 2, v3]), np.ones(3)
-
-
-def lagrange_triangle_stars(side=1.5):
-    # Equilateral rigid rotation, omega^2 = G M_total / side^3. Unstable for equal masses.
-    masses_ = np.ones(3)
-    radius = side / math.sqrt(3.0)
-    omega = math.sqrt(G * masses_.sum() / side**3)
-    angles = np.radians([90.0, 210.0, 330.0])
-    pos = radius * np.stack([np.cos(angles), np.sin(angles), np.zeros(3)], axis=1)
-    vel = omega * radius * np.stack([-np.sin(angles), np.cos(angles), np.zeros(3)], axis=1)
-    return pos, vel, masses_
-
-
-def hierarchical_triple_stars(inner=0.4, outer=5.0, inclination_deg=20.0):
-    # Tight 1.0 + 0.8 binary orbited by a 1.2 star; stable (outer/inner ratio 12.5).
-    m = np.array([1.0, 0.8, 1.2])
-    m_in, m_tot = m[0] + m[1], m.sum()
-    x_hat = np.array([1.0, 0.0, 0.0])
-    y_hat = np.array([0.0, 1.0, 0.0])
-    tilt = math.radians(inclination_deg)
-    outer_dir = np.array([0.0, math.cos(tilt), math.sin(tilt)])
-
-    v_in = math.sqrt(G * m_in / inner)
-    v_out = math.sqrt(G * m_tot / outer)
-    binary_pos = -(m[2] / m_tot) * outer * x_hat
-    binary_vel = -(m[2] / m_tot) * v_out * outer_dir
-
-    pos = np.array(
-        [
-            binary_pos - (m[1] / m_in) * inner * x_hat,
-            binary_pos + (m[0] / m_in) * inner * x_hat,
-            (m_in / m_tot) * outer * x_hat,
-        ]
-    )
-    vel = np.array(
-        [
-            binary_vel - (m[1] / m_in) * v_in * y_hat,
-            binary_vel + (m[0] / m_in) * v_in * y_hat,
-            (m_in / m_tot) * v_out * outer_dir,
-        ]
-    )
-    return pos, vel, m
-
-
-def pythagorean_stars():
-    # Burrau (1913): masses 3:4:5 at rest on a 3-4-5 triangle (scaled to 0.6:0.8:1.0).
-    # Very close encounters: a fixed timestep fails here (watch |dE/E0|).
-    pos = np.array([[1.0, 3.0, 0.0], [-2.0, -1.0, 0.0], [1.0, -1.0, 0.0]])
-    return pos, np.zeros((3, 3)), np.array([0.6, 0.8, 1.0])
-
-
 SCENARIO_BUILDERS = {
     "Figure-8 (periodic)": (figure_eight_stars, (4.0, 12.0)),
     "Lagrange triangle (unstable)": (lagrange_triangle_stars, (4.0, 12.0)),
@@ -2615,7 +2455,7 @@ def write_body_instances(shown_positions, shown_radii):
 
     star_light_data[:NUM_STARS, :3] = shown_positions[:NUM_STARS]
     # Mass-luminosity relation L ~ M^3.5.
-    star_light_data[:NUM_STARS, 3] = np.maximum(masses[:NUM_STARS], MIN_MASS_SOLAR) ** 3.5
+    star_light_data[:NUM_STARS, 3] = luminosity(np.maximum(masses[:NUM_STARS], MIN_MASS_SOLAR))
 
     body_data = np.hstack(
         [
