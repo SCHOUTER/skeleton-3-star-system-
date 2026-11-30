@@ -38,3 +38,6 @@ Thumbs.db
 
 # Stills saved with F12
 captures/
+
+# Study plots
+studies/out/
