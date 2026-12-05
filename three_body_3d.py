@@ -54,23 +54,28 @@ planet_scale = 1.0
 show_planets = True
 show_trails = True
 
-# Interface palette (RGBA 0-1): almanac paper, ink and red rubric.
-# Text colours keep >= 4.5:1 contrast on every paper tone.
-PAPER = (0.937, 0.910, 0.847, 1.0)
-PAPER_DEEP = (0.894, 0.859, 0.776, 1.0)
-PAPER_HOVER = (0.863, 0.820, 0.722, 1.0)
-PAPER_ACTIVE = (0.827, 0.776, 0.659, 1.0)
-INK = (0.118, 0.102, 0.086, 1.0)
-INK_SOFT = (0.353, 0.318, 0.282, 1.0)
-RULE = (0.118, 0.102, 0.086, 0.22)
-RULE_STRONG = (0.118, 0.102, 0.086, 0.55)
-RUBRIC = (0.659, 0.157, 0.118, 1.0)
-VERDICT_GOOD = (0.184, 0.365, 0.227, 1.0)
-VERDICT_FAIR = (0.478, 0.341, 0.043, 1.0)
+# Interface palette (RGBA 0-1): the plate archive. Smoked plate glass, its green
+# cut edge, emulsion-white text, manila sleeve tags and red marking ink.
+# Text colours keep >= 4.5:1 contrast on every glass tone they sit on.
+GLASS = (0.078, 0.102, 0.094, 1.0)
+GLASS_RAISED = (0.110, 0.141, 0.129, 1.0)
+GLASS_HOVER = (0.145, 0.188, 0.172, 1.0)
+GLASS_ACTIVE = (0.184, 0.239, 0.220, 1.0)
+TEXT = (0.890, 0.910, 0.882, 1.0)
+TEXT_SOFT = (0.600, 0.660, 0.630, 1.0)
+EDGE = (0.431, 0.604, 0.525, 1.0)
+EDGE_LIGHT = (0.640, 0.820, 0.730, 1.0)
+RULE = (0.431, 0.604, 0.525, 0.30)
+RULE_STRONG = (0.431, 0.604, 0.525, 0.65)
+MANILA = (0.851, 0.745, 0.525, 1.0)
+MANILA_HOVER = (0.906, 0.812, 0.612, 1.0)
+MARK_RED = (0.937, 0.455, 0.388, 1.0)
+VERDICT_GOOD = (0.545, 0.812, 0.592, 1.0)
+VERDICT_FAIR = (0.949, 0.690, 0.290, 1.0)
 FONT_DIR = Path(__file__).parent / "fonts"
-FONT_SIZE = 17
-HEADING_SIZE = 19
-TITLE_SIZE = 24
+FONT_SIZE = 16
+LABEL_SIZE = 13
+TITLE_SIZE = 22
 PANEL_WIDTH = 410  # logical pixels, docked to the right edge
 CAPTURE_DIR = Path(__file__).parent / "captures"
 ENERGY_ERROR_GOOD = 1e-6
@@ -610,12 +615,12 @@ def update_diagnostics(force=False):
 
 
 def energy_verdict(energy_error):
-    """Plain verdict and its ink colour for a relative energy error."""
+    """Plain verdict and its colour for a relative energy error."""
     if energy_error < ENERGY_ERROR_GOOD:
         return "good", VERDICT_GOOD
     if energy_error < ENERGY_ERROR_POOR:
         return "acceptable", VERDICT_FAIR
-    return "poor, reduce dt", RUBRIC
+    return "poor, reduce dt", MARK_RED
 
 
 def detect_collision(pos, previous_pos):
@@ -646,7 +651,7 @@ SCENARIO_NOTES = {
     "Figure-8 (periodic)": "Equal masses on one figure-eight; repeats every 1.0068 yr.",
     "Lagrange triangle (unstable)": "Rigid rotating triangle; tiny perturbations break it up.",
     "Hierarchical triple (stable)": "Binary (P = 0.19 yr) + outer star (P = 6.45 yr).",
-    "Pythagorean (stress test)": "Close encounters; fixed dt fails by ~3 yr. Watch |dE/E0|.",
+    "Pythagorean (stress test)": "Close encounters; fixed dt fails by ~3 yr. Watch |ΔE/E₀|.",
 }
 
 
@@ -1085,35 +1090,40 @@ def palette_bytes(color, alpha=1.0):
 
 
 def make_label_texture(text, font):
-    """A paper slip with the system name in ink under a red rubric rule."""
+    """A manila sleeve tag with the system name in dark caps."""
     bounds = font.getbbox(text)
-    image_width = bounds[2] - bounds[0] + 24
-    image_height = bounds[3] - bounds[1] + 18
+    pad_x, pad_y = round(9 * label_scale), round(6 * label_scale)
+    image_width = bounds[2] - bounds[0] + pad_x * 2
+    image_height = bounds[3] - bounds[1] + pad_y * 2
 
     image = Image.new("RGBA", (image_width, image_height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     draw.rectangle(
         (0, 0, image_width - 1, image_height - 1),
-        fill=palette_bytes(PAPER, 0.94),
-        outline=palette_bytes(RULE_STRONG),
+        fill=palette_bytes(MANILA, 0.92),
+        outline=palette_bytes(GLASS, 0.5),
     )
-    draw.line((5, 4, image_width - 6, 4), fill=palette_bytes(RUBRIC), width=2)
-    draw.text((12 - bounds[0], 11 - bounds[1]), text, font=font, fill=palette_bytes(INK))
+    draw.text((pad_x - bounds[0], pad_y - bounds[1]), text, font=font, fill=palette_bytes(GLASS))
 
     texture = ctx.texture(image.size, 4, image.tobytes(), alignment=1)
     texture.filter = (moderngl.LINEAR, moderngl.LINEAR)
     return texture, image.size
 
 
-label_font = ImageFont.truetype(str(FONT_DIR / "OldStandard-Bold.ttf"), 18)
+# Tags are rasterised in framebuffer pixels, so scale them by the display's content scale.
+label_scale = max(glfw.get_window_content_scale(window)[0], 1.0)
+label_font = ImageFont.truetype(str(FONT_DIR / "Chivo-SemiBold.ttf"), round(13 * label_scale))
 system_label_textures = [make_label_texture(name.upper(), label_font) for name in system_names]
 
 
 def draw_system_labels(projection, view, width, height):
-    """Draw each system's name just above its projected centre of mass."""
+    """Draw each system's name above its projected centre of mass, lifting any overlaps."""
     ctx.disable(moderngl.DEPTH_TEST)
     view_projection = projection @ view
+    lift = 12.0 * label_scale
+    gap = 4.0 * label_scale
 
+    placed = []  # (centre x, centre y, width, height, texture) in framebuffer pixels
     for star_indices, (texture, (label_width, label_height)) in zip(
         system_star_indices, system_label_textures, strict=True
     ):
@@ -1126,11 +1136,19 @@ def draw_system_labels(projection, view, width, height):
         ndc = clip[:3] / clip[3]
         if abs(ndc[0]) > 1.0 or abs(ndc[1]) > 1.0 or not -1.0 <= ndc[2] <= 1.0:
             continue
+        x = (ndc[0] + 1.0) * 0.5 * width
+        y = (ndc[1] + 1.0) * 0.5 * height + label_height * 0.5 + lift
+        moved = True
+        while moved:
+            moved = False
+            for px, py, pw, ph, _ in placed:
+                if abs(x - px) * 2 < label_width + pw and abs(y - py) * 2 < label_height + ph:
+                    y = py + (ph + label_height) * 0.5 + gap
+                    moved = True
+        placed.append((x, y, label_width, label_height, texture))
 
-        label_program["center_ndc"].value = (
-            float(ndc[0]),
-            float(ndc[1] + (label_height * 0.5 + 12.0) * 2.0 / height),
-        )
+    for x, y, label_width, label_height, texture in placed:
+        label_program["center_ndc"].value = (x * 2.0 / width - 1.0, y * 2.0 / height - 1.0)
         label_program["size_ndc"].value = (label_width * 2.0 / width, label_height * 2.0 / height)
         texture.use(location=0)
         label_vao.render(mode=moderngl.TRIANGLE_STRIP, vertices=4)
@@ -1712,7 +1730,7 @@ glfw.set_key_callback(window, key_callback)
 
 # ============================================================
 # INTERFACE
-# Dear ImGui drawn into the simulation window: a paper panel docked to the
+# Dear ImGui drawn into the simulation window: a glass panel docked to the
 # right and a HUD slip over the scene. The UI is built each frame on the main
 # thread before the physics steps, so edits never race the integrator.
 # ============================================================
@@ -1802,8 +1820,8 @@ def setup_ui():
     implot.create_context()
     io = imgui.get_io()
     io.set_ini_filename("")
-    for style_name in ("Regular", "Bold", "Italic"):
-        path = FONT_DIR / f"OldStandard-{style_name}.ttf"
+    for style_name in ("Regular", "SemiBold", "Bold"):
+        path = FONT_DIR / f"Chivo-{style_name}.ttf"
         ui_fonts[style_name] = io.fonts.add_font_from_file_ttf(str(path), FONT_SIZE)
 
     # macOS window coordinates are already logical points; elsewhere scale by the DPI.
@@ -1819,59 +1837,65 @@ def apply_ui_style():
     style = imgui.get_style()
     Col = imgui.Col_
     colors = {
-        Col.text: INK,
-        Col.text_disabled: INK_SOFT,
-        Col.window_bg: PAPER,
-        Col.child_bg: PAPER,
-        Col.popup_bg: PAPER,
+        Col.text: TEXT,
+        Col.text_disabled: TEXT_SOFT,
+        Col.window_bg: GLASS,
+        Col.child_bg: GLASS,
+        Col.popup_bg: GLASS_RAISED,
         Col.border: RULE_STRONG,
-        Col.frame_bg: PAPER_DEEP,
-        Col.frame_bg_hovered: PAPER_HOVER,
-        Col.frame_bg_active: PAPER_ACTIVE,
-        Col.button: PAPER_DEEP,
-        Col.button_hovered: PAPER_HOVER,
-        Col.button_active: PAPER_ACTIVE,
-        Col.header: PAPER_ACTIVE,
-        Col.header_hovered: PAPER_HOVER,
-        Col.header_active: PAPER_ACTIVE,
-        Col.check_mark: INK,
-        Col.checkbox_selected_bg: PAPER_DEEP,
-        Col.slider_grab: INK,
-        Col.slider_grab_active: RUBRIC,
+        Col.frame_bg: GLASS_RAISED,
+        Col.frame_bg_hovered: GLASS_HOVER,
+        Col.frame_bg_active: GLASS_ACTIVE,
+        Col.button: GLASS_RAISED,
+        Col.button_hovered: GLASS_HOVER,
+        Col.button_active: GLASS_ACTIVE,
+        Col.header: (*EDGE[:3], 0.34),
+        Col.header_hovered: (*EDGE[:3], 0.18),
+        Col.header_active: (*EDGE[:3], 0.45),
+        Col.check_mark: EDGE_LIGHT,
+        Col.checkbox_selected_bg: GLASS_RAISED,
+        Col.slider_grab: EDGE_LIGHT,
+        Col.slider_grab_active: MANILA,
         Col.separator: RULE,
         Col.separator_hovered: RULE_STRONG,
-        Col.separator_active: RUBRIC,
-        Col.tab: PAPER_DEEP,
-        Col.tab_hovered: PAPER_HOVER,
-        Col.tab_selected: PAPER,
-        Col.tab_selected_overline: RUBRIC,
-        Col.table_header_bg: PAPER,
+        Col.separator_active: EDGE_LIGHT,
+        Col.tab: GLASS,
+        Col.tab_hovered: GLASS_HOVER,
+        Col.tab_selected: GLASS_ACTIVE,
+        Col.tab_selected_overline: EDGE_LIGHT,
+        Col.tab_dimmed: GLASS,
+        Col.tab_dimmed_selected: GLASS_ACTIVE,
+        Col.tab_dimmed_selected_overline: EDGE_LIGHT,
+        Col.table_header_bg: GLASS,
         Col.table_border_light: RULE,
         Col.table_border_strong: RULE_STRONG,
         Col.table_row_bg: (0.0, 0.0, 0.0, 0.0),
         Col.table_row_bg_alt: (0.0, 0.0, 0.0, 0.0),
-        Col.scrollbar_bg: PAPER,
-        Col.scrollbar_grab: PAPER_ACTIVE,
-        Col.scrollbar_grab_hovered: INK_SOFT,
-        Col.scrollbar_grab_active: INK,
-        Col.text_selected_bg: (*RUBRIC[:3], 0.25),
-        Col.input_text_cursor: RUBRIC,
-        Col.nav_cursor: RUBRIC,
+        Col.scrollbar_bg: GLASS,
+        Col.scrollbar_grab: GLASS_ACTIVE,
+        Col.scrollbar_grab_hovered: EDGE,
+        Col.scrollbar_grab_active: EDGE_LIGHT,
+        Col.text_selected_bg: (*EDGE[:3], 0.40),
+        Col.input_text_cursor: MANILA,
+        Col.nav_cursor: EDGE_LIGHT,
         Col.resize_grip: (0.0, 0.0, 0.0, 0.0),
     }
     for index, rgba in colors.items():
         style.set_color_(index, color(rgba))
 
-    style.window_padding = imgui.ImVec2(18, 16)
-    style.frame_padding = imgui.ImVec2(8, 5)
-    style.item_spacing = imgui.ImVec2(8, 7)
-    style.cell_padding = imgui.ImVec2(6, 5)
-    style.scrollbar_size = 10
+    # One 8 px grid for panel and HUD.
+    style.window_padding = imgui.ImVec2(16, 16)
+    style.frame_padding = imgui.ImVec2(8, 6)
+    style.item_spacing = imgui.ImVec2(8, 8)
+    style.item_inner_spacing = imgui.ImVec2(8, 4)
+    style.cell_padding = imgui.ImVec2(8, 6)
+    style.scrollbar_size = 8
     style.grab_min_size = 12
     style.window_border_size = 1
     style.frame_border_size = 1
-    style.tab_border_size = 1
+    style.tab_border_size = 0
     style.tab_bar_border_size = 1
+    style.tab_bar_overline_size = 2
     for name in ("window", "child", "frame", "popup", "grab", "tab", "scrollbar"):
         setattr(style, f"{name}_rounding", 0)
     style.scale_all_sizes(ui_scale)
@@ -1879,16 +1903,16 @@ def apply_ui_style():
 
     plot_style = implot.get_style()
     for index, rgba in {
-        implot.Col_.frame_bg: PAPER,
-        implot.Col_.plot_bg: PAPER,
+        implot.Col_.frame_bg: GLASS,
+        implot.Col_.plot_bg: GLASS_RAISED,
         implot.Col_.plot_border: RULE_STRONG,
-        implot.Col_.axis_text: INK_SOFT,
+        implot.Col_.axis_text: TEXT_SOFT,
         implot.Col_.axis_grid: RULE,
         implot.Col_.axis_tick: RULE_STRONG,
-        implot.Col_.title_text: INK,
-        implot.Col_.legend_bg: PAPER,
+        implot.Col_.title_text: TEXT,
+        implot.Col_.legend_bg: GLASS,
         implot.Col_.legend_border: RULE,
-        implot.Col_.legend_text: INK,
+        implot.Col_.legend_text: TEXT,
     }.items():
         plot_style.set_color_(index, color(rgba))
 
@@ -1915,20 +1939,26 @@ def shutdown_ui():
 
 
 def heading(text):
-    """Section heading in red rubric italic, set off by more space above than below."""
+    """Section label in manila caps over an edge rule; more space above than below."""
     imgui.dummy(imgui.ImVec2(0, 8 * ui_scale))
-    imgui.push_font(ui_fonts["Italic"], HEADING_SIZE)
-    imgui.text_colored(color(RUBRIC), text)
+    imgui.push_font(ui_fonts["SemiBold"], LABEL_SIZE)
+    imgui.text_colored(color(MANILA), text.upper())
     imgui.pop_font()
+    x, y = imgui.get_cursor_screen_pos()
+    width = imgui.get_content_region_avail().x
+    y -= 4 * ui_scale
+    imgui.get_window_draw_list().add_line(
+        imgui.ImVec2(x, y), imgui.ImVec2(x + width, y), color_u32(RULE_STRONG), 1.0
+    )
 
 
-def note(text, rgba=INK_SOFT):
+def note(text, rgba=TEXT_SOFT):
     imgui.push_style_color(imgui.Col_.text, color(rgba))
     imgui.text_wrapped(text)
     imgui.pop_style_color()
 
 
-def text_right(text, rgba=INK):
+def text_right(text, rgba=TEXT):
     """Right-align text in the current cell, so tabular figures line up."""
     offset = imgui.get_content_region_avail().x - imgui.calc_text_size(text).x
     imgui.set_cursor_pos_x(imgui.get_cursor_pos_x() + max(offset, 0.0))
@@ -1949,13 +1979,25 @@ def swatch(rgb):
 
 
 def primary_button(label, width):
-    """Ink-filled button for the one main action on the panel."""
-    imgui.push_style_color(imgui.Col_.button, color(INK))
-    imgui.push_style_color(imgui.Col_.button_hovered, color(INK_SOFT))
-    imgui.push_style_color(imgui.Col_.button_active, color(RUBRIC))
-    imgui.push_style_color(imgui.Col_.text, color(PAPER))
+    """Manila-filled button: the one reversed element on the panel."""
+    imgui.push_style_color(imgui.Col_.button, color(MANILA))
+    imgui.push_style_color(imgui.Col_.button_hovered, color(MANILA_HOVER))
+    imgui.push_style_color(imgui.Col_.button_active, color(EDGE_LIGHT))
+    imgui.push_style_color(imgui.Col_.text, color(GLASS))
+    imgui.push_style_color(imgui.Col_.border, color(MANILA))
+    imgui.push_font(ui_fonts["SemiBold"], FONT_SIZE)
     pressed = imgui.button(label, imgui.ImVec2(width, 0))
-    imgui.pop_style_color(4)
+    imgui.pop_font()
+    imgui.pop_style_color(5)
+    return pressed
+
+
+def outline_button(label, width):
+    """Unfilled button for an action that discards state."""
+    imgui.push_style_color(imgui.Col_.button, color(GLASS, 0.0))
+    imgui.push_style_color(imgui.Col_.border, color(EDGE))
+    pressed = imgui.button(label, imgui.ImVec2(width, 0))
+    imgui.pop_style_color(2)
     return pressed
 
 
@@ -2016,17 +2058,18 @@ def draw_panel_head():
     imgui.text(WINDOW_TITLE)
     imgui.pop_font()
     note(f"{NUM_STARS} stars, {NUM_PLANETS} planets, {len(system_names)} systems")
-    imgui.dummy(imgui.ImVec2(0, 4 * ui_scale))
+    imgui.dummy(imgui.ImVec2(0, 8 * ui_scale))
 
-    half = (imgui.get_content_region_avail().x - imgui.get_style().item_spacing.x) * 0.5
-    if primary_button("Resume  (P)" if paused else "Pause  (P)", half):
+    # Reset discards the run, so it sits apart from Pause and stays unfilled.
+    avail = imgui.get_content_region_avail().x
+    reset_width = 96 * ui_scale
+    gap = 24 * ui_scale
+    if primary_button("Resume  (P)" if paused else "Pause  (P)", avail - reset_width - gap):
         toggle_pause()
-    imgui.same_line()
-    if imgui.button("Reset", imgui.ImVec2(half, 0)):
+    imgui.same_line(0, gap)
+    if outline_button("Reset", reset_width):
         reset_simulation()
-    if status_message:
-        note(status_message, RUBRIC)
-    imgui.dummy(imgui.ImVec2(0, 4 * ui_scale))
+    imgui.dummy(imgui.ImVec2(0, 8 * ui_scale))
 
 
 def draw_simulation_tab():
@@ -2107,7 +2150,7 @@ def draw_ephemeris_table(system_index):
     imgui.table_setup_column("Body", imgui.TableColumnFlags_.width_stretch)
     imgui.table_setup_column("Mass (solar)", imgui.TableColumnFlags_.width_fixed)
     imgui.table_setup_column("|v| (AU/yr)", imgui.TableColumnFlags_.width_fixed)
-    imgui.push_style_color(imgui.Col_.text, color(INK_SOFT))
+    imgui.push_style_color(imgui.Col_.text, color(TEXT_SOFT))
     imgui.table_headers_row()
     imgui.pop_style_color()
 
@@ -2134,12 +2177,8 @@ def draw_ephemeris_table(system_index):
 
 def draw_body_entry(body_index):
     """The selected body as a live ephemeris entry; every value can be edited."""
-    heading("Entry")
+    heading(body_names[body_index])
     swatch(body_colors[body_index])
-    imgui.push_font(ui_fonts["Bold"], HEADING_SIZE)
-    imgui.text(body_names[body_index])
-    imgui.pop_font()
-    imgui.same_line()
     kind = "star" if body_index < NUM_STARS else "planet"
     note(f"{kind} in {system_names[body_system[body_index]]}")
 
@@ -2148,14 +2187,14 @@ def draw_body_entry(body_index):
         imgui.table_setup_column("", imgui.TableColumnFlags_.width_fixed, 18 * ui_scale)
         imgui.table_setup_column("Position (AU)", imgui.TableColumnFlags_.width_stretch)
         imgui.table_setup_column("Velocity (AU/yr)", imgui.TableColumnFlags_.width_stretch)
-        imgui.push_style_color(imgui.Col_.text, color(INK_SOFT))
+        imgui.push_style_color(imgui.Col_.text, color(TEXT_SOFT))
         imgui.table_headers_row()
         imgui.pop_style_color()
         for component, axis in enumerate("xyz"):
             imgui.table_next_row()
             imgui.table_next_column()
             imgui.align_text_to_frame_padding()
-            imgui.text_colored(color(INK_SOFT), axis)
+            imgui.text_colored(color(TEXT_SOFT), axis)
             for property_name, values in (("position", positions), ("velocity", velocities)):
                 imgui.table_next_column()
                 imgui.set_next_item_width(-1)
@@ -2249,7 +2288,7 @@ def draw_view_tab():
     if begin_form("keys", 110):
         for key, action in KEY_HELP:
             form_row(key)
-            imgui.text_colored(color(INK_SOFT), action)
+            imgui.text_colored(color(TEXT_SOFT), action)
         imgui.end_table()
 
 
@@ -2262,11 +2301,11 @@ def draw_diagnostics_tab():
     verdict, verdict_color = energy_verdict(diagnostics["energy_error"])
     if begin_form("conservation", 190):
         for label, text, rgba in (
-            ("Energy E", f"{diagnostics['energy']:.6e}", INK),
-            ("Energy drift |dE/E₀|", f"{diagnostics['energy_error']:.2e}", INK),
+            ("Energy E", f"{diagnostics['energy']:.6e}", TEXT),
+            ("Energy drift |ΔE/E₀|", f"{diagnostics['energy_error']:.2e}", TEXT),
             ("Verdict", verdict, verdict_color),
-            ("Momentum |P|, ideal 0", f"{diagnostics['momentum']:.2e}", INK),
-            ("Spin drift |dL|/|L₀|", f"{diagnostics['angular_error']:.2e}", INK),
+            ("Momentum |P|, ideal 0", f"{diagnostics['momentum']:.2e}", TEXT),
+            ("Spin drift |dL|/|L₀|", f"{diagnostics['angular_error']:.2e}", TEXT),
         ):
             form_row(label)
             text_right(text, rgba)
@@ -2275,21 +2314,21 @@ def draw_diagnostics_tab():
     heading("Energy drift over time")
     plot_flags = implot.Flags_.no_legend | implot.Flags_.no_menus
     if implot.begin_plot("##energy", imgui.ImVec2(-1, 230 * ui_scale), plot_flags):
-        implot.setup_axes("t (yr)", "log₁₀ |dE/E₀|", implot.AxisFlags_.auto_fit)
+        implot.setup_axes("t (yr)", "log₁₀ |ΔE/E₀|", implot.AxisFlags_.auto_fit)
         implot.setup_axis_limits(implot.ImAxis_.y1, -16.0, 0.0, implot.Cond_.always)
         thresholds = implot.Spec()
         thresholds.flags = implot.InfLinesFlags_.horizontal
-        thresholds.line_color = color(RUBRIC, 0.6)
+        thresholds.line_color = color(MARK_RED, 0.9)
         implot.plot_inf_lines(
             "limits",
             np.log10([ENERGY_ERROR_GOOD, ENERGY_ERROR_POOR]),
             thresholds,
         )
         drift = implot.Spec()
-        drift.line_color = color(INK)
+        drift.line_color = color(TEXT)
         drift.line_weight = 1.5
         implot.plot_line(
-            "|dE/E₀|",
+            "|ΔE/E₀|",
             np.asarray(energy_error_times, dtype=np.float64),
             np.asarray(energy_error_values, dtype=np.float64),
             drift,
@@ -2309,11 +2348,36 @@ PANEL_TABS = (
 # ---------- scene overlays ----------
 
 
+def hud_label(text, raise_by=0.0):
+    """Manila caps label, dropped so its baseline meets a larger value beside it."""
+    imgui.set_cursor_pos_y(imgui.get_cursor_pos_y() + raise_by * ui_scale)
+    imgui.push_font(ui_fonts["SemiBold"], LABEL_SIZE)
+    imgui.text_colored(color(MANILA), text)
+    imgui.pop_font()
+
+
+def stamp(text, rgba=MARK_RED):
+    """A reversed state stamp: filled block, glass-dark bold caps."""
+    imgui.push_font(ui_fonts["Bold"], LABEL_SIZE)
+    size = imgui.calc_text_size(text)
+    pad = imgui.ImVec2(8 * ui_scale, 3 * ui_scale)
+    x, y = imgui.get_cursor_screen_pos()
+    imgui.get_window_draw_list().add_rect_filled(
+        imgui.ImVec2(x, y),
+        imgui.ImVec2(x + size.x + pad.x * 2, y + size.y + pad.y * 2),
+        color_u32(rgba),
+    )
+    imgui.set_cursor_screen_pos(imgui.ImVec2(x + pad.x, y + pad.y))
+    imgui.text_colored(color(GLASS), text)
+    imgui.pop_font()
+    imgui.dummy(imgui.ImVec2(0, pad.y))
+
+
 def draw_hud():
-    """Running head on a paper slip: time, integration, energy verdict, stamps."""
-    margin = 14 * ui_scale
+    """Running head on a glass slip: time, integration, energy verdict, stamps."""
+    margin = 16 * ui_scale
     imgui.set_next_window_pos(imgui.ImVec2(margin, margin))
-    imgui.set_next_window_bg_alpha(0.94)
+    imgui.set_next_window_bg_alpha(0.88)
     flags = (
         imgui.WindowFlags_.no_decoration
         | imgui.WindowFlags_.always_auto_resize
@@ -2327,38 +2391,54 @@ def draw_hud():
     verdict, verdict_color = energy_verdict(diagnostics["energy_error"])
     table_flags = imgui.TableFlags_.borders_inner_h | imgui.TableFlags_.sizing_fixed_fit
     if imgui.begin_table("hud", 2, table_flags):
-        imgui.table_setup_column("label", imgui.TableColumnFlags_.width_fixed, 82 * ui_scale)
-        imgui.table_setup_column("value", imgui.TableColumnFlags_.width_fixed)
-        for label, text, rgba in (
-            ("Time", f"{simulation_years:.5f} yr", INK),
-            ("Speed", f"×{time_scale:.1f}", INK),
-            ("Method", integrator_name, INK),
-            ("dt", f"{DT:.0e} yr", INK),
-            ("|dE/E₀|", f"{diagnostics['energy_error']:.2e}  {verdict}", verdict_color),
-            ("Frame rate", f"{imgui.get_io().framerate:.0f} fps", INK_SOFT),
+        imgui.table_setup_column("label", imgui.TableColumnFlags_.width_fixed, 72 * ui_scale)
+        imgui.table_setup_column("value", imgui.TableColumnFlags_.width_fixed, 232 * ui_scale)
+
+        # Time leads by weight and size; the label drops to share its baseline.
+        imgui.table_next_row()
+        imgui.table_next_column()
+        hud_label("TIME", (TITLE_SIZE - LABEL_SIZE) * 0.72)
+        imgui.table_next_column()
+        imgui.push_font(ui_fonts["Bold"], TITLE_SIZE)
+        text_right(f"{simulation_years:.5f} yr")
+        imgui.pop_font()
+
+        for label, text, rgba, font in (
+            ("METHOD", integrator_name, TEXT, "Regular"),
+            ("STEP", f"dt {DT:.0e} yr   ×{time_scale:.1f}", TEXT, "Regular"),
+            (
+                "|ΔE/E₀|",
+                f"{diagnostics['energy_error']:.2e}   {verdict}",
+                verdict_color,
+                "SemiBold",
+            ),
+            ("FRAME", f"{imgui.get_io().framerate:4.0f} fps", TEXT_SOFT, "Regular"),
         ):
             imgui.table_next_row()
             imgui.table_next_column()
-            imgui.text_colored(color(INK_SOFT), label)
+            hud_label(label, (FONT_SIZE - LABEL_SIZE) * 0.72)
             imgui.table_next_column()
+            imgui.push_font(ui_fonts[font], FONT_SIZE)
             text_right(text, rgba)
+            imgui.pop_font()
         imgui.end_table()
 
-    if paused:
-        imgui.push_font(ui_fonts["Bold"], FONT_SIZE)
-        imgui.text_colored(color(RUBRIC), "PAUSED")
-        imgui.pop_font()
-    imgui.push_text_wrap_pos(imgui.get_cursor_pos_x() + 278 * ui_scale)
-    if status_message:
-        imgui.text_colored(color(RUBRIC), status_message)
+    alerts = [status_message] if status_message else []
     if math.isfinite(last_escape_press):
-        imgui.text_colored(color(RUBRIC), "Press Esc again to quit.")
+        alerts.append("Press Esc again to quit.")
+    if paused or alerts:
+        imgui.dummy(imgui.ImVec2(0, 2 * ui_scale))
+    if paused:
+        stamp("PAUSED")
+    imgui.push_text_wrap_pos(imgui.get_cursor_pos_x() + 304 * ui_scale)
+    for alert in alerts:
+        imgui.text_colored(color(MARK_RED), alert)
     imgui.pop_text_wrap_pos()
     imgui.end()
 
 
 def draw_selection_marker(projection, view, scene_width, height):
-    """Paper ring and name slip around the selected body in the scene."""
+    """Measuring mark and sleeve tag around the selected body in the scene."""
     if selected_body is None or selected_body >= visible_body_count():
         return
     center = camera_body_positions[selected_body]
@@ -2372,20 +2452,36 @@ def draw_selection_marker(projection, view, scene_width, height):
     pixel_radius = camera_body_radii[selected_body] / distance * projection[1, 1] * height * 0.5
     ring = max(pixel_radius * 1.2 + 4.0, 10.0) * 1.0
 
+    # The plate measurer's mark: a circle with two ticks pointing in from left and below.
     draw_list = imgui.get_background_draw_list()
-    draw_list.add_circle(imgui.ImVec2(x, y), ring, color_u32(PAPER), 64, 1.5 * ui_scale)
-
-    name = body_names[selected_body]
-    text_size = imgui.calc_text_size(name)
-    left = x + ring * 0.72 + 6.0
-    top = y - ring * 0.72 - text_size.y - 6.0
-    pad = 5.0 * ui_scale
-    draw_list.add_rect_filled(
-        imgui.ImVec2(left - pad, top - pad),
-        imgui.ImVec2(left + text_size.x + pad, top + text_size.y + pad),
-        color_u32(PAPER, 0.94),
+    line = 1.5 * ui_scale
+    tick = 10.0 * ui_scale
+    draw_list.add_circle(imgui.ImVec2(x, y), ring, color_u32(EDGE_LIGHT), 64, line)
+    gap = ring + 4.0 * ui_scale
+    draw_list.add_line(
+        imgui.ImVec2(x - gap - tick, y), imgui.ImVec2(x - gap, y), color_u32(EDGE_LIGHT), line
     )
-    draw_list.add_text(imgui.ImVec2(left, top), color_u32(INK), name)
+    draw_list.add_line(
+        imgui.ImVec2(x, y + gap), imgui.ImVec2(x, y + gap + tick), color_u32(EDGE_LIGHT), line
+    )
+
+    # Manila sleeve tag up and to the right, joined to the ring by a leader.
+    name = body_names[selected_body]
+    imgui.push_font(ui_fonts["SemiBold"], FONT_SIZE)
+    text_size = imgui.calc_text_size(name)
+    pad = imgui.ImVec2(8.0 * ui_scale, 4.0 * ui_scale)
+    corner = imgui.ImVec2(x + ring * 0.71, y - ring * 0.71)
+    left = corner.x + 14.0 * ui_scale
+    bottom = corner.y - 14.0 * ui_scale
+    top = bottom - text_size.y - pad.y * 2
+    draw_list.add_line(corner, imgui.ImVec2(left, bottom), color_u32(EDGE_LIGHT), line)
+    draw_list.add_rect_filled(
+        imgui.ImVec2(left, top),
+        imgui.ImVec2(left + text_size.x + pad.x * 2, bottom),
+        color_u32(MANILA, 0.94),
+    )
+    draw_list.add_text(imgui.ImVec2(left + pad.x, top + pad.y), color_u32(GLASS), name)
+    imgui.pop_font()
 
 
 def build_ui(scene_width, height):
